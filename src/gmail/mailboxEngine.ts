@@ -1,0 +1,330 @@
+import {
+  EmailBody,
+  EmailMessage,
+  ItemFeedback,
+  MailTransport,
+  RawGmailMessage,
+  ReaderPrefs,
+  SubscriptionFeedback,
+  SubscriptionRule,
+} from '../types';
+import { assertSafeLabelMutation } from './client';
+import { buildEmailMessage } from './detector';
+import { extractEmailBody } from './mime';
+import { GmailStateStore } from './stateLabels';
+import { rankEmailsAndSubscriptions, RankingOutput } from '../ranking/predictor';
+
+export interface SyncProgress {
+  loaded: number;
+  total: number;
+  phase: 'connecting' | 'fetching' | 'ready';
+}
+
+export class MailboxEngine {
+  private userEmail = '';
+  private stateStore!: GmailStateStore;
+  private readonly rawMetadataById = new Map<string, RawGmailMessage>();
+  private readonly bodyCacheById = new Map<string, EmailBody>();
+  private messages: EmailMessage[] = [];
+  private ranking: RankingOutput | null = null;
+
+  constructor(public readonly transport: MailTransport) {}
+
+  getUserEmail(): string {
+    return this.userEmail;
+  }
+
+  getPrefs(): ReaderPrefs {
+    return this.stateStore.getPrefs();
+  }
+
+  getAllMessages(): EmailMessage[] {
+    return this.messages;
+  }
+
+  getMessageById(id: string): EmailMessage | undefined {
+    return this.messages.find((m) => m.id === id);
+  }
+
+  getRanking(): RankingOutput {
+    if (!this.ranking) {
+      this.recomputeRanking();
+    }
+    return this.ranking!;
+  }
+
+  private rebuildMessagesAndRanking(): void {
+    const upId = this.stateStore.getItemUpLabelId();
+    const downId = this.stateStore.getItemDownLabelId();
+
+    const built: EmailMessage[] = [];
+    for (const raw of this.rawMetadataById.values()) {
+      built.push(
+        buildEmailMessage(raw, {
+          itemUpLabelId: upId,
+          itemDownLabelId: downId,
+          getRuleForKey: (key) => this.stateStore.getSubscriptionRule(key),
+        }),
+      );
+    }
+    built.sort((a, b) => b.timestampMs - a.timestampMs);
+    this.messages = built;
+    this.recomputeRanking();
+  }
+
+  recomputeRanking(nowMs?: number): RankingOutput {
+    const prefs = this.stateStore.getPrefs();
+    this.ranking = rankEmailsAndSubscriptions(this.messages, {
+      nowMs,
+      blend: prefs.blend,
+      getSubscriptionFeedback: (key) => this.stateStore.getSubscriptionFeedback(key),
+      getSubscriptionRule: (key) => this.stateStore.getSubscriptionRule(key),
+    });
+    return this.ranking;
+  }
+
+  async loadInitial(onProgress?: (progress: SyncProgress) => void): Promise<void> {
+    onProgress?.({ loaded: 0, total: 0, phase: 'connecting' });
+    const [profile, labels] = await Promise.all([
+      this.transport.getProfile(),
+      this.transport.listLabels(),
+    ]);
+    this.userEmail = profile.emailAddress;
+    this.stateStore = new GmailStateStore(this.transport, labels);
+
+    const prefs = this.stateStore.getPrefs();
+    const stubs = await this.transport.listRecentMessages(prefs.windowDays, 180);
+    const total = stubs.length;
+    onProgress?.({ loaded: 0, total, phase: 'fetching' });
+
+    if (total === 0) {
+      this.rawMetadataById.clear();
+      this.rebuildMessagesAndRanking();
+      onProgress?.({ loaded: 0, total: 0, phase: 'ready' });
+      return;
+    }
+
+    // Fetch first batch immediately for fast time-to-first-feed, then stream remainder
+    const firstBatchSize = Math.min(36, total);
+    const firstBatch = stubs.slice(0, firstBatchSize);
+    const remaining = stubs.slice(firstBatchSize);
+
+    let loaded = 0;
+    const fetchOne = async (id: string): Promise<void> => {
+      const raw = await this.transport.getMessageMetadata(id);
+      this.rawMetadataById.set(id, raw);
+      loaded++;
+    };
+
+    await Promise.all(firstBatch.map((s) => fetchOne(s.id)));
+    this.rebuildMessagesAndRanking();
+    onProgress?.({ loaded, total, phase: remaining.length === 0 ? 'ready' : 'fetching' });
+
+    if (remaining.length > 0) {
+      const chunkSize = 48;
+      for (let i = 0; i < remaining.length; i += chunkSize) {
+        const chunk = remaining.slice(i, i + chunkSize);
+        await Promise.all(chunk.map((s) => fetchOne(s.id)));
+        this.rebuildMessagesAndRanking();
+        onProgress?.({
+          loaded,
+          total,
+          phase: i + chunkSize >= remaining.length ? 'ready' : 'fetching',
+        });
+      }
+    }
+  }
+
+  /**
+   * Fast delta refresh:
+   * - Reloads user labels (syncing newsletter ratings, rules, and preferences from other devices).
+   * - Fetches metadata only for newly arrived messages in the window.
+   * - Reconciles UNREAD, STARRED, and INBOX system states across all cached messages in 3 fast list queries.
+   */
+  async refresh(): Promise<void> {
+    const labels = await this.transport.listLabels();
+    this.stateStore.refreshFromLabels(labels);
+    const prefs = this.stateStore.getPrefs();
+
+    const baseFilter = `newer_than:${prefs.windowDays}d -in:chats -in:drafts -in:sent -in:trash -in:spam`;
+    const [stubs, unreadIds, starredIds, inboxIds] = await Promise.all([
+      this.transport.listRecentMessages(prefs.windowDays, 180),
+      this.transport.listMessageIdsByQuery(`is:unread ${baseFilter}`, 250),
+      this.transport.listMessageIdsByQuery(`is:starred ${baseFilter}`, 250),
+      this.transport.listMessageIdsByQuery(`in:inbox ${baseFilter}`, 250),
+    ]);
+
+    const currentWindowSet = new Set(stubs.map((s) => s.id));
+    for (const cachedId of Array.from(this.rawMetadataById.keys())) {
+      if (!currentWindowSet.has(cachedId)) {
+        this.rawMetadataById.delete(cachedId);
+      }
+    }
+
+    const newIds = stubs.map((s) => s.id).filter((id) => !this.rawMetadataById.has(id));
+    if (newIds.length > 0) {
+      await Promise.all(
+        newIds.map(async (id) => {
+          const raw = await this.transport.getMessageMetadata(id);
+          this.rawMetadataById.set(id, raw);
+        }),
+      );
+    }
+
+    // Reconcile UNREAD, STARRED, INBOX system labels on already-cached messages
+    const unreadSet = new Set(unreadIds);
+    const starredSet = new Set(starredIds);
+    const inboxSet = new Set(inboxIds);
+
+    for (const [id, raw] of this.rawMetadataById.entries()) {
+      if (newIds.includes(id)) continue;
+      const nextLabels = new Set(
+        (raw.labelIds ?? []).filter((l) => l !== 'UNREAD' && l !== 'STARRED' && l !== 'INBOX'),
+      );
+      if (unreadSet.has(id)) nextLabels.add('UNREAD');
+      if (starredSet.has(id)) nextLabels.add('STARRED');
+      if (inboxSet.has(id)) nextLabels.add('INBOX');
+      raw.labelIds = Array.from(nextLabels);
+    }
+
+    this.rebuildMessagesAndRanking();
+  }
+
+  async getEmailBody(messageId: string): Promise<EmailBody> {
+    const cached = this.bodyCacheById.get(messageId);
+    if (cached) return cached;
+    const full = await this.transport.getMessageFull(messageId);
+    const body = await extractEmailBody(full, this.transport);
+    this.bodyCacheById.set(messageId, body);
+    return body;
+  }
+
+  private applyOptimisticLabels(
+    messageId: string,
+    addLabelIds: string[],
+    removeLabelIds: string[],
+  ): string[] | null {
+    assertSafeLabelMutation(addLabelIds, removeLabelIds);
+    const raw = this.rawMetadataById.get(messageId);
+    if (!raw) return null;
+    const prev = [...(raw.labelIds ?? [])];
+    const removeSet = new Set(removeLabelIds);
+    const updated = new Set(prev.filter((id) => !removeSet.has(id)));
+    for (const addId of addLabelIds) {
+      updated.add(addId);
+    }
+    raw.labelIds = Array.from(updated);
+    this.rebuildMessagesAndRanking();
+    return prev;
+  }
+
+  private async mutateMessageLabels(
+    messageId: string,
+    addLabelIds: string[],
+    removeLabelIds: string[],
+  ): Promise<void> {
+    if (addLabelIds.length === 0 && removeLabelIds.length === 0) return;
+    const previous = this.applyOptimisticLabels(messageId, addLabelIds, removeLabelIds);
+    try {
+      const authoritative = await this.transport.modifyMessageLabels(
+        messageId,
+        addLabelIds,
+        removeLabelIds,
+      );
+      const raw = this.rawMetadataById.get(messageId);
+      if (raw) {
+        raw.labelIds = authoritative;
+        this.rebuildMessagesAndRanking();
+      }
+    } catch (err) {
+      const raw = this.rawMetadataById.get(messageId);
+      if (raw && previous) {
+        raw.labelIds = previous;
+        this.rebuildMessagesAndRanking();
+      }
+      throw err;
+    }
+  }
+
+  async markRead(messageId: string, forceArchive?: boolean): Promise<void> {
+    const msg = this.getMessageById(messageId);
+    if (!msg) return;
+    const shouldArchive = forceArchive ?? this.getPrefs().archiveOnRead;
+    const remove: string[] = [];
+    if (msg.isUnread) remove.push('UNREAD');
+    if (shouldArchive && msg.isInInbox) remove.push('INBOX');
+    if (remove.length === 0) return;
+    await this.mutateMessageLabels(messageId, [], remove);
+  }
+
+  async markUnread(messageId: string): Promise<void> {
+    const msg = this.getMessageById(messageId);
+    if (!msg || msg.isUnread) return;
+    await this.mutateMessageLabels(messageId, ['UNREAD'], []);
+  }
+
+  async toggleArchive(messageId: string): Promise<void> {
+    const msg = this.getMessageById(messageId);
+    if (!msg) return;
+    if (msg.isInInbox) {
+      await this.mutateMessageLabels(messageId, [], ['INBOX']);
+    } else {
+      await this.mutateMessageLabels(messageId, ['INBOX'], []);
+    }
+  }
+
+  async toggleStar(messageId: string): Promise<void> {
+    const msg = this.getMessageById(messageId);
+    if (!msg) return;
+    if (msg.isStarred) {
+      await this.mutateMessageLabels(messageId, [], ['STARRED']);
+    } else {
+      await this.mutateMessageLabels(messageId, ['STARRED'], []);
+    }
+  }
+
+  async setItemFeedback(messageId: string, nextFeedback: ItemFeedback): Promise<void> {
+    const { upId, downId } = await this.stateStore.ensureItemFeedbackLabels();
+    const add: string[] = [];
+    const remove: string[] = [];
+
+    if (nextFeedback === 'up') {
+      add.push(upId);
+      remove.push(downId);
+    } else if (nextFeedback === 'down') {
+      add.push(downId);
+      remove.push(upId);
+    } else {
+      remove.push(upId, downId);
+    }
+    await this.mutateMessageLabels(messageId, add, remove);
+  }
+
+  async setSubscriptionFeedback(
+    sourceEncodedKey: string,
+    feedback: SubscriptionFeedback,
+  ): Promise<void> {
+    await this.stateStore.setSubscriptionFeedback(sourceEncodedKey, feedback);
+    this.recomputeRanking();
+  }
+
+  async setSubscriptionRule(
+    sourceEncodedKey: string,
+    rule: SubscriptionRule,
+  ): Promise<void> {
+    await this.stateStore.setSubscriptionRule(sourceEncodedKey, rule);
+    this.rebuildMessagesAndRanking();
+  }
+
+  async updatePrefs(patch: Partial<ReaderPrefs>): Promise<ReaderPrefs> {
+    const prevPrefs = this.getPrefs();
+    const merged: ReaderPrefs = { ...prevPrefs, ...patch };
+    const saved = await this.stateStore.savePrefs(merged);
+    if (saved.windowDays !== prevPrefs.windowDays) {
+      await this.refresh();
+    } else {
+      this.recomputeRanking();
+    }
+    return saved;
+  }
+}

@@ -1,0 +1,1393 @@
+import { GoogleAuthSession, resolveConfiguredClientId } from '../auth/googleAuth';
+import { GmailRestTransport } from '../gmail/client';
+import { DemoMailTransport } from '../gmail/demoTransport';
+import { MailboxEngine, SyncProgress } from '../gmail/mailboxEngine';
+import { sanitizeEmailToSrcdoc } from '../sanitize/htmlSanitizer';
+import {
+  ActiveTab,
+  EmailBody,
+  ItemFeedback,
+  NewsletterSubscriptionSummary,
+  RankedEmail,
+  ReadSubfilter,
+  SubscriptionFeedback,
+  WindowDays,
+} from '../types';
+
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function formatRelativeTime(timestampMs: number, nowMs = Date.now()): string {
+  if (!timestampMs) return '';
+  const diffSec = Math.max(0, Math.round((nowMs - timestampMs) / 1000));
+  if (diffSec < 60) return 'just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDays = Math.floor(diffHr / 24);
+  if (diffDays < 7) return `${diffDays}d ago`;
+  const d = new Date(timestampMs);
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+function describeBlend(blend: number): string {
+  if (blend <= 5) return 'Newest first';
+  if (blend >= 95) return 'Best match first';
+  if (blend < 40) return `Mostly newest (${blend}%)`;
+  if (blend > 68) return `Mostly match (${blend}%)`;
+  return `Balanced (${blend}%)`;
+}
+
+export class NewsletterAppView {
+  private readonly auth: GoogleAuthSession;
+  private engine: MailboxEngine | null = null;
+
+  private activeTab: ActiveTab = 'feed';
+  private readSubfilter: ReadSubfilter = 'all';
+  private searchQuery = '';
+
+  private selectedMessageId: string | null = null;
+  /**
+   * Keeps the item currently opened from the Main Feed anchored in the list
+   * while reading on desktop, then removes it into Read as soon as selection moves.
+   */
+  private pinnedJustReadId: string | null = null;
+  private mobileReadingOpen = false;
+
+  private currentBody: EmailBody | null = null;
+  private loadingBodyForId: string | null = null;
+  private allowImagesForIds = new Set<string>();
+
+  private syncProgress: SyncProgress | null = null;
+  private isRefreshing = false;
+  private authError: string | null = null;
+  private showClientIdOverride = false;
+  private showSettingsModal = false;
+  private showShortcutsModal = false;
+  private toastMessage: string | null = null;
+  private toastTimer: number | null = null;
+  private blendSaveTimer: number | null = null;
+
+  constructor(private readonly root: HTMLElement) {
+    this.auth = new GoogleAuthSession(resolveConfiguredClientId());
+    this.installKeyboardShortcuts();
+  }
+
+  mount(): void {
+    this.render();
+  }
+
+  private showToast(msg: string): void {
+    this.toastMessage = msg;
+    if (this.toastTimer !== null) {
+      window.clearTimeout(this.toastTimer);
+    }
+    this.renderToastOnly();
+    this.toastTimer = window.setTimeout(() => {
+      this.toastMessage = null;
+      this.renderToastOnly();
+    }, 3200);
+  }
+
+  private renderToastOnly(): void {
+    const existing = this.root.querySelector('.toast-bar');
+    if (existing) existing.remove();
+    if (this.toastMessage) {
+      const div = document.createElement('div');
+      div.className = 'toast-bar';
+      div.setAttribute('role', 'status');
+      div.textContent = this.toastMessage;
+      this.root.appendChild(div);
+    }
+  }
+
+  private isDarkMode(): boolean {
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+  }
+
+  private async connectWithGoogle(clientIdInput?: string): Promise<void> {
+    this.authError = null;
+    if (clientIdInput !== undefined) {
+      this.auth.setClientId(clientIdInput);
+    }
+    if (!this.auth.getClientId()) {
+      this.authError = 'Enter a Google OAuth 2.0 Web Client ID (*.apps.googleusercontent.com) to authorize Gmail.';
+      this.render();
+      return;
+    }
+
+    try {
+      await this.auth.requestInteractiveSignIn();
+      const transport = new GmailRestTransport({
+        getAccessToken: () => this.auth.getValidAccessToken(),
+        onUnauthorized: () => this.auth.trySilentRefresh(),
+      });
+      await this.startSessionWithTransport(new MailboxEngine(transport));
+    } catch (err) {
+      this.authError = err instanceof Error ? err.message : String(err);
+      this.engine = null;
+      this.syncProgress = null;
+      this.render();
+    }
+  }
+
+  private async startDemoSession(): Promise<void> {
+    this.authError = null;
+    const demoEngine = new MailboxEngine(new DemoMailTransport());
+    await this.startSessionWithTransport(demoEngine);
+  }
+
+  private async startSessionWithTransport(engine: MailboxEngine): Promise<void> {
+    this.engine = engine;
+    this.activeTab = 'feed';
+    this.selectedMessageId = null;
+    this.pinnedJustReadId = null;
+    this.mobileReadingOpen = false;
+    this.currentBody = null;
+
+    await engine.loadInitial((progress) => {
+      this.syncProgress = progress;
+      if (engine.getUserEmail()) {
+        this.auth.setUserEmailHint(engine.getUserEmail());
+      }
+      this.render();
+    });
+    this.syncProgress = null;
+    this.render();
+  }
+
+  private async handleSignOut(): Promise<void> {
+    if (this.engine && !this.engine.transport.isDemo) {
+      await this.auth.signOut();
+    }
+    this.engine = null;
+    this.selectedMessageId = null;
+    this.pinnedJustReadId = null;
+    this.currentBody = null;
+    this.allowImagesForIds.clear();
+    this.render();
+  }
+
+  private async handleRefresh(): Promise<void> {
+    if (!this.engine || this.isRefreshing) return;
+    this.isRefreshing = true;
+    this.pinnedJustReadId = null;
+    this.render();
+    try {
+      await this.engine.refresh();
+      this.showToast('Synced with Gmail');
+    } catch (err) {
+      this.showToast(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.isRefreshing = false;
+      this.render();
+    }
+  }
+
+  /**
+   * Compute visible items for the active list tab, preserving `pinnedJustReadId`
+   * in the Main Feed while it remains the actively viewed desktop item.
+   */
+  private getVisibleListItems(): RankedEmail[] {
+    if (!this.engine) return [];
+    const ranking = this.engine.getRanking();
+
+    let items: RankedEmail[];
+    if (this.activeTab === 'feed') {
+      items = [...ranking.unreadFeed];
+      if (
+        this.pinnedJustReadId &&
+        this.selectedMessageId === this.pinnedJustReadId &&
+        !items.some((r) => r.email.id === this.pinnedJustReadId)
+      ) {
+        const pinned = ranking.rankedByMessageId.get(this.pinnedJustReadId);
+        if (pinned && pinned.email.isNewsletter) {
+          items.push(pinned);
+          items.sort((a, b) => {
+            if (Math.abs(b.feedScore - a.feedScore) > 1e-9) {
+              return b.feedScore - a.feedScore;
+            }
+            return b.email.timestampMs - a.email.timestampMs;
+          });
+        }
+      }
+    } else if (this.activeTab === 'read') {
+      items = ranking.readFeed.filter((r) => {
+        if (this.readSubfilter === 'inbox') return r.email.isInInbox;
+        if (this.readSubfilter === 'archived') return !r.email.isInInbox;
+        return true;
+      });
+    } else if (this.activeTab === 'saved') {
+      items = [...ranking.savedFeed];
+    } else {
+      return [];
+    }
+
+    const q = this.searchQuery.trim().toLowerCase();
+    if (!q) return items;
+
+    return items.filter(
+      (r) =>
+        r.email.subject.toLowerCase().includes(q) ||
+        r.email.sourceTitle.toLowerCase().includes(q) ||
+        r.email.snippet.toLowerCase().includes(q) ||
+        r.email.senderEmail.toLowerCase().includes(q),
+    );
+  }
+
+  private async openMessage(messageId: string): Promise<void> {
+    if (!this.engine) return;
+    const msg = this.engine.getMessageById(messageId);
+    if (!msg) return;
+
+    const wasUnread = msg.isUnread;
+    this.selectedMessageId = messageId;
+    this.mobileReadingOpen = true;
+
+    if (this.activeTab === 'feed') {
+      this.pinnedJustReadId = messageId;
+    } else {
+      this.pinnedJustReadId = null;
+    }
+
+    this.currentBody = null;
+    this.loadingBodyForId = messageId;
+    this.render();
+
+    const bodyPromise = this.engine.getEmailBody(messageId);
+    const markReadPromise = wasUnread
+      ? this.engine.markRead(messageId).catch((err) => {
+          this.showToast(`Could not mark read in Gmail: ${err instanceof Error ? err.message : String(err)}`);
+        })
+      : Promise.resolve();
+
+    try {
+      const [body] = await Promise.all([bodyPromise, markReadPromise]);
+      if (this.selectedMessageId === messageId) {
+        this.currentBody = body;
+        this.loadingBodyForId = null;
+        this.render();
+      }
+    } catch (err) {
+      if (this.selectedMessageId === messageId) {
+        this.loadingBodyForId = null;
+        this.showToast(`Failed to load message: ${err instanceof Error ? err.message : String(err)}`);
+        this.render();
+      }
+    }
+  }
+
+  private stepSelection(delta: 1 | -1): void {
+    if (!this.engine || this.activeTab === 'subscriptions') return;
+    const visible = this.getVisibleListItems();
+    if (visible.length === 0) return;
+
+    const currentIdx = this.selectedMessageId
+      ? visible.findIndex((r) => r.email.id === this.selectedMessageId)
+      : -1;
+
+    let targetIdx: number;
+    if (currentIdx === -1) {
+      targetIdx = delta === 1 ? 0 : visible.length - 1;
+    } else {
+      targetIdx = Math.max(0, Math.min(visible.length - 1, currentIdx + delta));
+    }
+
+    const targetId = visible[targetIdx]?.email.id;
+    if (targetId && targetId !== this.selectedMessageId) {
+      void this.openMessage(targetId);
+    }
+  }
+
+  private async toggleItemFeedback(messageId: string, kind: 'up' | 'down'): Promise<void> {
+    if (!this.engine) return;
+    const msg = this.engine.getMessageById(messageId);
+    if (!msg) return;
+    const next: ItemFeedback = msg.itemFeedback === kind ? null : kind;
+    try {
+      const promise = this.engine.setItemFeedback(messageId, next);
+      this.render();
+      await promise;
+      this.render();
+    } catch (err) {
+      this.showToast(`Failed to save rating: ${err instanceof Error ? err.message : String(err)}`);
+      this.render();
+    }
+  }
+
+  private async toggleSubFeedback(
+    encodedKey: string,
+    current: SubscriptionFeedback,
+    kind: 'up' | 'down',
+  ): Promise<void> {
+    if (!this.engine) return;
+    const next: SubscriptionFeedback = current === kind ? 'neutral' : kind;
+    try {
+      await this.engine.setSubscriptionFeedback(encodedKey, next);
+      this.showToast(
+        next === 'up'
+          ? 'Boosted newsletter in Gmail'
+          : next === 'down'
+            ? 'Demoted newsletter in Gmail'
+            : 'Cleared newsletter rating',
+      );
+      this.render();
+    } catch (err) {
+      this.showToast(`Failed to save newsletter rating: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private installKeyboardShortcuts(): void {
+    window.addEventListener('keydown', (ev) => {
+      if (!this.engine) return;
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        if (ev.key === 'Escape') {
+          target.blur();
+        }
+        return;
+      }
+
+      if (ev.key === '?') {
+        ev.preventDefault();
+        this.showShortcutsModal = !this.showShortcutsModal;
+        this.render();
+        return;
+      }
+
+      if (ev.key === 'Escape') {
+        if (this.showSettingsModal || this.showShortcutsModal) {
+          this.showSettingsModal = false;
+          this.showShortcutsModal = false;
+          this.render();
+          return;
+        }
+        if (this.mobileReadingOpen) {
+          this.mobileReadingOpen = false;
+          this.pinnedJustReadId = null;
+          this.render();
+        }
+        return;
+      }
+
+      if (this.showSettingsModal || this.showShortcutsModal) return;
+
+      if (ev.key === 'j') {
+        ev.preventDefault();
+        this.stepSelection(1);
+      } else if (ev.key === 'k') {
+        ev.preventDefault();
+        this.stepSelection(-1);
+      } else if (ev.key === 'r' && !ev.metaKey && !ev.ctrlKey) {
+        ev.preventDefault();
+        void this.handleRefresh();
+      } else if (this.selectedMessageId) {
+        const id = this.selectedMessageId;
+        const msg = this.engine.getMessageById(id);
+        if (!msg) return;
+
+        if (ev.key === 'u') {
+          ev.preventDefault();
+          if (msg.isUnread) {
+            void this.engine.markRead(id).then(() => this.render());
+          } else {
+            this.pinnedJustReadId = null;
+            void this.engine.markUnread(id).then(() => {
+              this.showToast('Marked unread in Gmail');
+              this.render();
+            });
+          }
+        } else if (ev.key === 'e') {
+          ev.preventDefault();
+          void this.engine.toggleArchive(id).then(() => {
+            this.showToast(msg.isInInbox ? 'Archived in Gmail' : 'Moved back to Inbox');
+            this.render();
+          });
+        } else if (ev.key === 's') {
+          ev.preventDefault();
+          void this.engine.toggleStar(id).then(() => this.render());
+        } else if (ev.key === '+' || ev.key === '=' || ev.key === ']') {
+          ev.preventDefault();
+          void this.toggleItemFeedback(id, 'up');
+        } else if (ev.key === '-' || ev.key === '[') {
+          ev.preventDefault();
+          void this.toggleItemFeedback(id, 'down');
+        }
+      }
+    });
+  }
+
+  render(): void {
+    if (!this.engine) {
+      this.renderSignInScreen();
+      this.renderToastOnly();
+      return;
+    }
+
+    if (this.syncProgress && this.syncProgress.phase !== 'ready' && this.engine.getAllMessages().length === 0) {
+      this.renderInitialLoadingScreen();
+      this.renderToastOnly();
+      return;
+    }
+
+    this.renderWorkspace();
+    this.renderToastOnly();
+  }
+
+  private renderSignInScreen(): void {
+    const presetClientId = this.auth.getClientId();
+    const needsClientIdInput = !presetClientId || this.showClientIdOverride;
+    const origin = window.location.origin;
+
+    this.root.innerHTML = `
+      <main class="auth-shell">
+        <section class="auth-card">
+          <div class="auth-brand">
+            <img src="./icon.svg" alt="" />
+            <div>
+              <h1>Sift</h1>
+            </div>
+          </div>
+          <p class="auth-lead">
+            A static newsletter feed reader backed directly by your own Gmail account.
+            Reads your recent subscriptions, predicts how interesting each issue is, and syncs read, star, archive, and rating state in Gmail.
+          </p>
+
+          <div class="auth-guarantees">
+            <ul>
+              <li><strong>No server database:</strong> Runs entirely in your browser against <code>gmail.googleapis.com</code>.</li>
+              <li><strong>All state in Gmail:</strong> Uses native <code>UNREAD</code>, <code>STARRED</code>, and <code>INBOX</code> state plus hidden <code>NewsletterFeed/*</code> labels.</li>
+              <li><strong>Never deletes mail:</strong> Requests <code>gmail.modify</code> only and never calls delete or trash.</li>
+            </ul>
+          </div>
+
+          ${this.authError ? `<div class="error-banner">${escapeHtml(this.authError)}</div>` : ''}
+
+          ${
+            needsClientIdInput
+              ? `
+            <div class="auth-field">
+              <label for="oauth-client-id">Google OAuth 2.0 Web Client ID</label>
+              <input
+                id="oauth-client-id"
+                class="auth-input"
+                type="text"
+                placeholder="1234567890-abcdefg.apps.googleusercontent.com"
+                value="${escapeHtml(presetClientId)}"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </div>
+          `
+              : ''
+          }
+
+          <div class="auth-actions">
+            <button id="btn-google-signin" class="btn-primary" type="button">
+              Authorize with Gmail
+            </button>
+            <button id="btn-demo-mode" class="btn-secondary" type="button">
+              Preview with Sample Inbox
+            </button>
+          </div>
+
+          ${
+            presetClientId && !this.showClientIdOverride
+              ? `<p style="margin:12px 0 0;text-align:center;">
+                   <button id="btn-toggle-clientid" type="button" style="background:none;border:none;color:var(--text-muted);font-size:12px;text-decoration:underline;">
+                     Use a different OAuth Client ID
+                   </button>
+                 </p>`
+              : ''
+          }
+
+          <details class="auth-details" ${!presetClientId ? 'open' : ''}>
+            <summary>How to create a Google OAuth Client ID (one-time setup)</summary>
+            <ol>
+              <li>In <a href="https://console.cloud.google.com/apis/library/gmail.googleapis.com" target="_blank" rel="noopener noreferrer">Google Cloud Console</a>, enable the <strong>Gmail API</strong>.</li>
+              <li>Under <strong>Google Auth Platform → Audience / Scopes</strong>, add scope <code>https://www.googleapis.com/auth/gmail.modify</code> (and add your address under Test Users while in Testing mode).</li>
+              <li>Under <strong>Clients → Create Client</strong>, choose <strong>Web application</strong> and add Authorized JavaScript origin <code>${escapeHtml(origin)}</code>.</li>
+              <li>Paste the Client ID above, set <code>VITE_GOOGLE_CLIENT_ID</code> at build time, or bookmark <code>?client_id=YOUR_ID</code>.</li>
+            </ol>
+          </details>
+        </section>
+      </main>
+    `;
+
+    this.root.querySelector('#btn-google-signin')?.addEventListener('click', () => {
+      const inputEl = this.root.querySelector<HTMLInputElement>('#oauth-client-id');
+      const idVal = inputEl ? inputEl.value.trim() : this.auth.getClientId();
+      void this.connectWithGoogle(idVal);
+    });
+
+    this.root.querySelector('#btn-demo-mode')?.addEventListener('click', () => {
+      void this.startDemoSession();
+    });
+
+    this.root.querySelector('#btn-toggle-clientid')?.addEventListener('click', () => {
+      this.showClientIdOverride = true;
+      this.render();
+    });
+  }
+
+  private renderInitialLoadingScreen(): void {
+    const p = this.syncProgress;
+    const statusText =
+      p?.phase === 'connecting'
+        ? 'Connecting to Gmail and loading preferences...'
+        : `Loading recent messages (${p?.loaded ?? 0} / ${p?.total ?? 0})...`;
+
+    this.root.innerHTML = `
+      <main class="auth-shell">
+        <section class="auth-card" style="text-align:center;">
+          <img src="./icon.svg" alt="" style="width:44px;height:44px;border-radius:10px;margin-bottom:12px;" />
+          <h2 style="margin:0 0 8px;font-size:18px;">Preparing Your Feed</h2>
+          <p style="margin:0;color:var(--text-secondary);">${escapeHtml(statusText)}</p>
+        </section>
+      </main>
+    `;
+  }
+
+  private renderWorkspace(): void {
+    const engine = this.engine!;
+    const ranking = engine.getRanking();
+    const prefs = engine.getPrefs();
+    const activeSubs = ranking.subscriptions.filter(
+      (s) => s.rule === 'include' || (s.rule === 'auto' && s.autoDetected),
+    );
+
+    const progressNote =
+      this.syncProgress && this.syncProgress.phase === 'fetching'
+        ? ` (${this.syncProgress.loaded}/${this.syncProgress.total})`
+        : '';
+
+    this.root.innerHTML = `
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="brand-compact">
+            <img src="./icon.svg" alt="" />
+            <span>Sift</span>
+          </div>
+          <nav class="nav-tabs" aria-label="Feed views">
+            <button class="nav-tab ${this.activeTab === 'feed' ? 'active' : ''}" data-tab="feed" type="button">
+              Feed <span class="tab-count">${ranking.unreadFeed.length}</span>
+            </button>
+            <button class="nav-tab ${this.activeTab === 'read' ? 'active' : ''}" data-tab="read" type="button">
+              Read <span class="tab-count">${ranking.readFeed.length}</span>
+            </button>
+            <button class="nav-tab ${this.activeTab === 'saved' ? 'active' : ''}" data-tab="saved" type="button">
+              Saved <span class="tab-count">${ranking.savedFeed.length}</span>
+            </button>
+            <button class="nav-tab ${this.activeTab === 'subscriptions' ? 'active' : ''}" data-tab="subscriptions" type="button">
+              Sources <span class="tab-count">${activeSubs.length}</span>
+            </button>
+          </nav>
+        </div>
+
+        <div class="topbar-right">
+          ${engine.transport.isDemo ? `<span class="demo-badge">Sample Inbox</span>` : ''}
+          <span class="account-pill" title="${escapeHtml(engine.getUserEmail())}">
+            ${escapeHtml(engine.getUserEmail())}
+          </span>
+          <button id="btn-refresh" class="icon-btn" type="button" ${this.isRefreshing ? 'disabled' : ''} title="Sync with Gmail (r)">
+            ${this.isRefreshing ? 'Syncing…' : `↻ Sync${progressNote}`}
+          </button>
+          <button id="btn-settings" class="icon-btn" type="button" title="Reader settings">
+            Settings
+          </button>
+          <button id="btn-shortcuts" class="icon-btn" type="button" title="Keyboard shortcuts (?)">
+            ?
+          </button>
+          <button id="btn-signout" class="icon-btn" type="button">
+            ${engine.transport.isDemo ? 'Exit Demo' : 'Sign out'}
+          </button>
+        </div>
+      </header>
+
+      <div class="workspace ${this.mobileReadingOpen && this.selectedMessageId ? 'mobile-reading' : ''}">
+        ${
+          this.activeTab === 'subscriptions'
+            ? this.renderSubscriptionsMarkup(ranking.subscriptions)
+            : `
+              ${this.renderListPaneMarkup(prefs.blend)}
+              ${this.renderReaderPaneMarkup()}
+            `
+        }
+      </div>
+
+      ${this.showSettingsModal ? this.renderSettingsModalMarkup() : ''}
+      ${this.showShortcutsModal ? this.renderShortcutsModalMarkup() : ''}
+    `;
+
+    this.bindWorkspaceEvents();
+  }
+
+  private renderListPaneMarkup(blend: number): string {
+    const visible = this.getVisibleListItems();
+
+    return `
+      <aside class="list-pane">
+        <div class="feed-controls">
+          <div class="search-row">
+            <input
+              id="feed-search-input"
+              class="search-input"
+              type="search"
+              placeholder="Filter newsletters or topics…"
+              value="${escapeHtml(this.searchQuery)}"
+            />
+          </div>
+
+          ${
+            this.activeTab === 'feed'
+              ? `
+                <div class="blend-row">
+                  <span>Newest</span>
+                  <div class="blend-slider-wrap">
+                    <input
+                      id="blend-slider"
+                      type="range"
+                      min="0"
+                      max="100"
+                      step="5"
+                      value="${blend}"
+                      aria-label="Balance between newest and predicted interestingness"
+                    />
+                  </div>
+                  <span>Interesting</span>
+                </div>
+                <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-muted);">
+                  <span id="blend-caption">${escapeHtml(describeBlend(blend))}</span>
+                  <span>Read emails move to Read</span>
+                </div>
+              `
+              : ''
+          }
+
+          ${
+            this.activeTab === 'read'
+              ? `
+                <div class="subfilter-pills" role="group" aria-label="Read filter">
+                  <button class="pill-btn ${this.readSubfilter === 'all' ? 'active' : ''}" data-readfilter="all" type="button">All Read</button>
+                  <button class="pill-btn ${this.readSubfilter === 'inbox' ? 'active' : ''}" data-readfilter="inbox" type="button">In Inbox</button>
+                  <button class="pill-btn ${this.readSubfilter === 'archived' ? 'active' : ''}" data-readfilter="archived" type="button">Archived</button>
+                </div>
+              `
+              : ''
+          }
+        </div>
+
+        ${
+          visible.length === 0
+            ? `
+              <div class="empty-state">
+                <h3>${
+                  this.activeTab === 'feed'
+                    ? 'All caught up'
+                    : this.activeTab === 'read'
+                      ? 'No read newsletters match'
+                      : 'No saved issues yet'
+                }</h3>
+                <p>${
+                  this.activeTab === 'feed'
+                    ? 'Unread newsletters will appear here. Switch to the Read tab anytime to revisit past issues.'
+                    : this.activeTab === 'read'
+                      ? 'Emails you read from the main feed appear here.'
+                      : 'Star an issue or mark it interesting (👍) to find it quickly here.'
+                }</p>
+              </div>
+            `
+            : `
+              <ul class="feed-list" role="listbox" aria-label="Newsletter issues">
+                ${visible.map((item) => this.renderFeedItemMarkup(item)).join('')}
+              </ul>
+            `
+        }
+      </aside>
+    `;
+  }
+
+  private renderFeedItemMarkup(ranked: RankedEmail): string {
+    const { email, predictedInterest, reasons } = ranked;
+    const isSelected = email.id === this.selectedMessageId;
+    const pct = Math.round(predictedInterest * 100);
+    const matchClass =
+      pct >= 64 ? 'match-high' : pct <= 38 ? 'match-low' : 'match-mid';
+
+    const topReason = reasons[0] || ( !email.isInInbox ? 'Archived' : '' );
+
+    return `
+      <li
+        class="feed-item ${isSelected ? 'selected' : ''} ${email.isUnread ? 'is-unread' : 'is-read'}"
+        data-msgid="${escapeHtml(email.id)}"
+        role="option"
+        aria-selected="${isSelected ? 'true' : 'false'}"
+      >
+        <div class="item-top">
+          <span class="item-source">
+            ${email.isUnread ? `<span class="unread-dot" title="Unread"></span>` : ''}
+            <span>${escapeHtml(email.sourceTitle)}</span>
+          </span>
+          <span class="item-time">${escapeHtml(formatRelativeTime(email.timestampMs))}</span>
+        </div>
+
+        <h3 class="item-subject">${escapeHtml(email.subject)}</h3>
+        ${email.snippet ? `<p class="item-snippet">${escapeHtml(email.snippet)}</p>` : ''}
+
+        <div class="item-meta-row">
+          <div class="item-badges">
+            <span class="match-badge ${matchClass}" title="Predicted interestingness: ${pct}%">
+              ${pct}% match
+            </span>
+            ${topReason ? `<span class="reason-chip">${escapeHtml(topReason)}</span>` : ''}
+            ${!email.isInInbox ? `<span class="reason-chip">Archived</span>` : ''}
+          </div>
+
+          <div class="item-quick-actions">
+            <button
+              class="mini-rate-btn ${email.itemFeedback === 'up' ? 'active-up' : ''}"
+              data-quick-rate="up"
+              data-msgid="${escapeHtml(email.id)}"
+              type="button"
+              title="Interesting email (+)"
+            >👍</button>
+            <button
+              class="mini-rate-btn ${email.itemFeedback === 'down' ? 'active-down' : ''}"
+              data-quick-rate="down"
+              data-msgid="${escapeHtml(email.id)}"
+              type="button"
+              title="Not interesting email (-)"
+            >👎</button>
+            <button
+              class="mini-rate-btn ${email.isStarred ? 'active-star' : ''}"
+              data-quick-star="1"
+              data-msgid="${escapeHtml(email.id)}"
+              type="button"
+              title="Toggle Gmail star (s)"
+            >${email.isStarred ? '★' : '☆'}</button>
+          </div>
+        </div>
+      </li>
+    `;
+  }
+
+  private renderReaderPaneMarkup(): string {
+    const engine = this.engine!;
+    if (!this.selectedMessageId) {
+      return `
+        <main class="reader-pane">
+          <div class="reader-empty">
+            <h2 style="margin:0 0 6px;font-size:17px;color:var(--text-secondary);">Select an issue to read</h2>
+            <p style="margin:0;max-width:360px;">
+              Opening an issue marks it read in Gmail and moves it from your main feed to the Read tab.
+              Use <kbd>j</kbd> / <kbd>k</kbd> to step through issues and <kbd>+</kbd> / <kbd>-</kbd> to train your ranking.
+            </p>
+          </div>
+        </main>
+      `;
+    }
+
+    const ranking = engine.getRanking();
+    const ranked = ranking.rankedByMessageId.get(this.selectedMessageId);
+    const email = ranked?.email ?? engine.getMessageById(this.selectedMessageId);
+    if (!email) {
+      return `<main class="reader-pane"><div class="reader-empty">Message not found.</div></main>`;
+    }
+
+    const subSummary = ranking.subscriptions.find(
+      (s) => s.sourceEncodedKey === email.sourceEncodedKey,
+    );
+    const subFeedback: SubscriptionFeedback = subSummary?.feedback ?? 'neutral';
+    const prefs = engine.getPrefs();
+    const allowImages = prefs.alwaysLoadImages || this.allowImagesForIds.has(email.id);
+
+    let iframeHtml = '';
+    let blockedCount = 0;
+
+    if (this.loadingBodyForId === email.id && !this.currentBody) {
+      iframeHtml = `<div class="reader-loading">Loading email content from Gmail…</div>`;
+    } else if (this.currentBody && this.currentBody.messageId === email.id) {
+      const sanitized = sanitizeEmailToSrcdoc({
+        html: this.currentBody.html,
+        text: this.currentBody.text,
+        allowRemoteImages: allowImages,
+        darkMode: this.isDarkMode(),
+      });
+      blockedCount = sanitized.blockedRemoteImageCount;
+      iframeHtml = `
+        <iframe
+          class="reader-iframe"
+          sandbox="allow-popups allow-popups-to-escape-sandbox"
+          referrerpolicy="no-referrer"
+          title="${escapeHtml(email.subject)}"
+          srcdoc="${escapeHtml(sanitized.srcdoc)}"
+        ></iframe>
+      `;
+    }
+
+    const dateFormatted = email.timestampMs
+      ? new Date(email.timestampMs).toLocaleString(undefined, {
+          weekday: 'short',
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+        })
+      : email.dateHeader;
+
+    const pct = ranked ? Math.round(ranked.predictedInterest * 100) : 50;
+
+    return `
+      <main class="reader-pane">
+        <div class="reader-header">
+          <div class="mobile-back-row">
+            <button id="btn-mobile-back" class="btn-secondary" type="button">← Back to list</button>
+          </div>
+
+          <h1 class="reader-subject">${escapeHtml(email.subject)}</h1>
+
+          <div class="reader-byline">
+            <div>
+              <strong>${escapeHtml(email.sourceTitle)}</strong>
+              <span style="color:var(--text-muted);">&lt;${escapeHtml(email.senderEmail)}&gt;</span>
+              <span style="color:var(--text-muted);"> · ${escapeHtml(dateFormatted)}</span>
+            </div>
+            <div style="color:var(--text-muted);font-size:12px;">
+              Predicted interest: <strong>${pct}%</strong>
+              ${ranked && ranked.reasons.length > 0 ? `(${escapeHtml(ranked.reasons.join(' · '))})` : ''}
+            </div>
+          </div>
+
+          <div class="reader-feedback-strip">
+            <div class="feedback-groups">
+              <div class="feedback-cluster" role="group" aria-label="Feedback on this email">
+                <span class="cluster-label">This email:</span>
+                <button
+                  id="btn-item-up"
+                  class="chip-action ${email.itemFeedback === 'up' ? 'is-up' : ''}"
+                  type="button"
+                >👍 Interesting</button>
+                <button
+                  id="btn-item-down"
+                  class="chip-action ${email.itemFeedback === 'down' ? 'is-down' : ''}"
+                  type="button"
+                >👎 Not interesting</button>
+              </div>
+
+              <div class="feedback-cluster" role="group" aria-label="Feedback on this newsletter">
+                <span class="cluster-label" title="${escapeHtml(email.sourceTitle)}">
+                  ${escapeHtml(email.sourceTitle)}:
+                </span>
+                <button
+                  id="btn-sub-up"
+                  class="chip-action ${subFeedback === 'up' ? 'is-up' : ''}"
+                  type="button"
+                >👍 More</button>
+                <button
+                  id="btn-sub-down"
+                  class="chip-action ${subFeedback === 'down' ? 'is-down' : ''}"
+                  type="button"
+                >👎 Less</button>
+              </div>
+            </div>
+
+            <div class="mail-actions">
+              <button
+                id="btn-toggle-star"
+                class="chip-action ${email.isStarred ? 'is-starred' : ''}"
+                type="button"
+                title="Star in Gmail (s)"
+              >${email.isStarred ? '★ Starred' : '☆ Star'}</button>
+
+              <button
+                id="btn-toggle-archive"
+                class="chip-action"
+                type="button"
+                title="Archive / Move to Inbox in Gmail (e)"
+              >${email.isInInbox ? 'Archive' : 'Move to Inbox'}</button>
+
+              <button
+                id="btn-toggle-unread"
+                class="chip-action"
+                type="button"
+                title="Toggle read/unread in Gmail (u)"
+              >${email.isUnread ? 'Mark read' : 'Keep unread'}</button>
+
+              <button
+                id="btn-not-newsletter"
+                class="chip-action"
+                type="button"
+                title="Exclude this sender from the newsletter feed"
+              >Not a newsletter</button>
+
+              ${
+                email.unsubscribeUrl
+                  ? `<a
+                       href="${escapeHtml(email.unsubscribeUrl)}"
+                       target="_blank"
+                       rel="noopener noreferrer"
+                       class="chip-action"
+                       style="text-decoration:none;"
+                       title="Open sender's unsubscribe page in a new tab"
+                     >Unsubscribe ↗</a>`
+                  : ''
+              }
+            </div>
+          </div>
+        </div>
+
+        ${
+          !allowImages && blockedCount > 0
+            ? `
+              <div class="image-privacy-bar">
+                <span>Blocked ${blockedCount} remote image${blockedCount === 1 ? '' : 's'} (including potential open-tracking pixels).</span>
+                <button id="btn-load-images-once" class="btn-secondary" type="button" style="padding:4px 10px;font-size:12px;">
+                  Load images for this email
+                </button>
+              </div>
+            `
+            : ''
+        }
+
+        <div class="reader-body-wrap">
+          ${iframeHtml}
+        </div>
+      </main>
+    `;
+  }
+
+  private renderSubscriptionsMarkup(subs: NewsletterSubscriptionSummary[]): string {
+    const activeSubs = subs.filter(
+      (s) => s.rule === 'include' || (s.rule === 'auto' && s.autoDetected),
+    );
+    const excludedSubs = subs.filter((s) => s.rule === 'exclude');
+    const nonDetectedSenders = subs.filter((s) => s.rule === 'auto' && !s.autoDetected);
+
+    const renderCard = (
+      s: NewsletterSubscriptionSummary,
+      mode: 'active' | 'excluded' | 'other',
+    ): string => {
+      const pct = Math.round(s.predictedInterest * 100);
+      return `
+        <div class="sub-card">
+          <div class="sub-info">
+            <div class="sub-title">${escapeHtml(s.title)}</div>
+            <div class="sub-meta">
+              ${escapeHtml(s.senderEmail)}
+              · ${s.readCount}/${s.totalCount} read (${s.unreadCount} unread)
+              ${mode === 'active' ? ` · Predicted interest: <strong>${pct}%</strong>` : ''}
+            </div>
+          </div>
+          <div class="sub-controls">
+            ${
+              mode === 'active'
+                ? `
+                  <button
+                    class="chip-action ${s.feedback === 'up' ? 'is-up' : ''}"
+                    data-sub-rate="up"
+                    data-subkey="${escapeHtml(s.sourceEncodedKey)}"
+                    data-current="${s.feedback}"
+                    type="button"
+                  >👍 Interesting</button>
+                  <button
+                    class="chip-action ${s.feedback === 'down' ? 'is-down' : ''}"
+                    data-sub-rate="down"
+                    data-subkey="${escapeHtml(s.sourceEncodedKey)}"
+                    data-current="${s.feedback}"
+                    type="button"
+                  >👎 Uninteresting</button>
+                  <button
+                    class="chip-action"
+                    data-sub-rule="exclude"
+                    data-subkey="${escapeHtml(s.sourceEncodedKey)}"
+                    type="button"
+                  >Exclude</button>
+                  ${
+                    s.unsubscribeUrl
+                      ? `<a href="${escapeHtml(s.unsubscribeUrl)}" target="_blank" rel="noopener noreferrer" class="chip-action" style="text-decoration:none;">Unsubscribe ↗</a>`
+                      : ''
+                  }
+                `
+                : mode === 'excluded'
+                  ? `
+                    <button
+                      class="chip-action"
+                      data-sub-rule="auto"
+                      data-subkey="${escapeHtml(s.sourceEncodedKey)}"
+                      type="button"
+                    >Restore to Feed</button>
+                  `
+                  : `
+                    <button
+                      class="chip-action"
+                      data-sub-rule="include"
+                      data-subkey="${escapeHtml(s.sourceEncodedKey)}"
+                      type="button"
+                    >+ Treat as Newsletter</button>
+                  `
+            }
+          </div>
+        </div>
+      `;
+    };
+
+    return `
+      <main class="subscriptions-pane">
+        <div class="subs-container">
+          <section class="subs-section">
+            <h2>Active Newsletter Subscriptions (${activeSubs.length})</h2>
+            <p>
+              Feedback here is stored in hidden <code>NewsletterFeed/Sub/*</code> Gmail labels and shapes how future issues are ranked.
+            </p>
+            ${
+              activeSubs.length === 0
+                ? `<p style="color:var(--text-muted);">No newsletters detected in the current window.</p>`
+                : activeSubs.map((s) => renderCard(s, 'active')).join('')
+            }
+          </section>
+
+          ${
+            excludedSubs.length > 0
+              ? `
+                <section class="subs-section">
+                  <h2>Excluded Senders (${excludedSubs.length})</h2>
+                  <p>Hidden from your newsletter feed via <code>NewsletterFeed/Override/exclude/*</code> labels (emails remain untouched in Gmail).</p>
+                  ${excludedSubs.map((s) => renderCard(s, 'excluded')).join('')}
+                </section>
+              `
+              : ''
+          }
+
+          ${
+            nonDetectedSenders.length > 0
+              ? `
+                <section class="subs-section">
+                  <h2>Other Recent Senders (${nonDetectedSenders.length})</h2>
+                  <p>Recent emails without bulk/newsletter headers. Include any sender here if it is actually a newsletter you want in your feed.</p>
+                  ${nonDetectedSenders.map((s) => renderCard(s, 'other')).join('')}
+                </section>
+              `
+              : ''
+          }
+        </div>
+      </main>
+    `;
+  }
+
+  private renderSettingsModalMarkup(): string {
+    const prefs = this.engine!.getPrefs();
+    return `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+          <div class="modal-header">
+            <h2 id="settings-title">Reader Settings</h2>
+            <button id="btn-close-modal" class="icon-btn" type="button">Close</button>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Archive in Gmail on read</div>
+              <div class="setting-desc">When enabled, opening an issue removes both <code>UNREAD</code> and <code>INBOX</code> labels in Gmail.</div>
+            </div>
+            <input id="chk-archive-on-read" type="checkbox" ${prefs.archiveOnRead ? 'checked' : ''} />
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Always load remote images</div>
+              <div class="setting-desc">Off by default to prevent newsletter tracking pixels from reporting opens automatically.</div>
+            </div>
+            <input id="chk-always-images" type="checkbox" ${prefs.alwaysLoadImages ? 'checked' : ''} />
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Recent email window</div>
+              <div class="setting-desc">How many recent days of Gmail messages to inspect.</div>
+            </div>
+            <select id="sel-window-days" class="auth-input" style="width:auto;padding:5px 9px;">
+              ${([7, 14, 21, 30] as WindowDays[])
+                .map(
+                  (d) => `<option value="${d}" ${prefs.windowDays === d ? 'selected' : ''}>Last ${d} days</option>`,
+                )
+                .join('')}
+            </select>
+          </div>
+
+          <p style="margin:14px 0 0;font-size:12px;color:var(--text-muted);">
+            All settings sync across devices via a single hidden <code>NewsletterFeed/Prefs/*</code> label in your Gmail account.
+          </p>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderShortcutsModalMarkup(): string {
+    return `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
+          <div class="modal-header">
+            <h2 id="shortcuts-title">Keyboard Shortcuts</h2>
+            <button id="btn-close-modal" class="icon-btn" type="button">Close</button>
+          </div>
+          <table class="kbd-table">
+            <tbody>
+              <tr><td><kbd>j</kbd> / <kbd>k</kbd></td><td>Next / previous issue</td></tr>
+              <tr><td><kbd>+</kbd> or <kbd>]</kbd></td><td>Mark current issue interesting (👍)</td></tr>
+              <tr><td><kbd>-</kbd> or <kbd>[</kbd></td><td>Mark current issue not interesting (👎)</td></tr>
+              <tr><td><kbd>s</kbd></td><td>Star / unstar in Gmail</td></tr>
+              <tr><td><kbd>e</kbd></td><td>Archive / move back to Inbox in Gmail</td></tr>
+              <tr><td><kbd>u</kbd></td><td>Toggle read / unread state</td></tr>
+              <tr><td><kbd>r</kbd></td><td>Sync with Gmail</td></tr>
+              <tr><td><kbd>?</kbd></td><td>Toggle shortcut help</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  private bindWorkspaceEvents(): void {
+    const engine = this.engine!;
+
+    // Navigation tabs
+    for (const btn of Array.from(this.root.querySelectorAll<HTMLButtonElement>('[data-tab]'))) {
+      btn.addEventListener('click', () => {
+        const nextTab = btn.dataset.tab as ActiveTab;
+        if (nextTab !== this.activeTab) {
+          this.activeTab = nextTab;
+          this.pinnedJustReadId = null;
+          this.mobileReadingOpen = false;
+          this.render();
+        }
+      });
+    }
+
+    // Topbar actions
+    this.root.querySelector('#btn-refresh')?.addEventListener('click', () => {
+      void this.handleRefresh();
+    });
+    this.root.querySelector('#btn-signout')?.addEventListener('click', () => {
+      void this.handleSignOut();
+    });
+    this.root.querySelector('#btn-settings')?.addEventListener('click', () => {
+      this.showSettingsModal = true;
+      this.render();
+    });
+    this.root.querySelector('#btn-shortcuts')?.addEventListener('click', () => {
+      this.showShortcutsModal = true;
+      this.render();
+    });
+
+    // Search box (preserve focus & cursor while typing)
+    const searchEl = this.root.querySelector<HTMLInputElement>('#feed-search-input');
+    searchEl?.addEventListener('input', () => {
+      const pos = searchEl.selectionStart ?? searchEl.value.length;
+      this.searchQuery = searchEl.value;
+      this.render();
+      const nextSearch = this.root.querySelector<HTMLInputElement>('#feed-search-input');
+      if (nextSearch) {
+        nextSearch.focus();
+        nextSearch.setSelectionRange(pos, pos);
+      }
+    });
+
+    // Blend slider (live rerank + debounced Gmail label save)
+    const sliderEl = this.root.querySelector<HTMLInputElement>('#blend-slider');
+    sliderEl?.addEventListener('input', () => {
+      const val = Number.parseInt(sliderEl.value, 10);
+      const caption = this.root.querySelector('#blend-caption');
+      if (caption) caption.textContent = describeBlend(val);
+      if (this.blendSaveTimer !== null) {
+        window.clearTimeout(this.blendSaveTimer);
+      }
+      this.blendSaveTimer = window.setTimeout(() => {
+        void engine.updatePrefs({ blend: val }).then(() => this.render());
+      }, 220);
+    });
+
+    // Read tab subfilters
+    for (const pill of Array.from(this.root.querySelectorAll<HTMLButtonElement>('[data-readfilter]'))) {
+      pill.addEventListener('click', () => {
+        this.readSubfilter = pill.dataset.readfilter as ReadSubfilter;
+        this.render();
+      });
+    }
+
+    // Feed item clicks & quick inline actions
+    for (const rateBtn of Array.from(this.root.querySelectorAll<HTMLButtonElement>('[data-quick-rate]'))) {
+      rateBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const id = rateBtn.dataset.msgid!;
+        const kind = rateBtn.dataset.quickRate as 'up' | 'down';
+        void this.toggleItemFeedback(id, kind);
+      });
+    }
+
+    for (const starBtn of Array.from(this.root.querySelectorAll<HTMLButtonElement>('[data-quick-star]'))) {
+      starBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const id = starBtn.dataset.msgid!;
+        void engine.toggleStar(id).then(() => this.render());
+      });
+    }
+
+    for (const row of Array.from(this.root.querySelectorAll<HTMLLIElement>('.feed-item'))) {
+      row.addEventListener('click', () => {
+        const id = row.dataset.msgid;
+        if (id) void this.openMessage(id);
+      });
+    }
+
+    // Reader pane controls
+    this.root.querySelector('#btn-mobile-back')?.addEventListener('click', () => {
+      this.mobileReadingOpen = false;
+      this.pinnedJustReadId = null;
+      this.render();
+    });
+
+    if (this.selectedMessageId) {
+      const id = this.selectedMessageId;
+      const msg = engine.getMessageById(id);
+
+      this.root.querySelector('#btn-item-up')?.addEventListener('click', () => {
+        void this.toggleItemFeedback(id, 'up');
+      });
+      this.root.querySelector('#btn-item-down')?.addEventListener('click', () => {
+        void this.toggleItemFeedback(id, 'down');
+      });
+
+      if (msg) {
+        const subSummary = engine
+          .getRanking()
+          .subscriptions.find((s) => s.sourceEncodedKey === msg.sourceEncodedKey);
+        const curSubFb: SubscriptionFeedback = subSummary?.feedback ?? 'neutral';
+
+        this.root.querySelector('#btn-sub-up')?.addEventListener('click', () => {
+          void this.toggleSubFeedback(msg.sourceEncodedKey, curSubFb, 'up');
+        });
+        this.root.querySelector('#btn-sub-down')?.addEventListener('click', () => {
+          void this.toggleSubFeedback(msg.sourceEncodedKey, curSubFb, 'down');
+        });
+
+        this.root.querySelector('#btn-toggle-star')?.addEventListener('click', () => {
+          void engine.toggleStar(id).then(() => this.render());
+        });
+
+        this.root.querySelector('#btn-toggle-archive')?.addEventListener('click', () => {
+          const wasInInbox = msg.isInInbox;
+          void engine.toggleArchive(id).then(() => {
+            this.showToast(wasInInbox ? 'Archived in Gmail' : 'Moved back to Inbox');
+            this.render();
+          });
+        });
+
+        this.root.querySelector('#btn-toggle-unread')?.addEventListener('click', () => {
+          if (msg.isUnread) {
+            void engine.markRead(id).then(() => this.render());
+          } else {
+            this.pinnedJustReadId = null;
+            void engine.markUnread(id).then(() => {
+              this.showToast('Marked unread — returned to main feed');
+              this.render();
+            });
+          }
+        });
+
+        this.root.querySelector('#btn-not-newsletter')?.addEventListener('click', () => {
+          void engine.setSubscriptionRule(msg.sourceEncodedKey, 'exclude').then(() => {
+            this.selectedMessageId = null;
+            this.pinnedJustReadId = null;
+            this.mobileReadingOpen = false;
+            this.showToast(`Excluded "${msg.sourceTitle}" from newsletter feed`);
+            this.render();
+          });
+        });
+
+        this.root.querySelector('#btn-load-images-once')?.addEventListener('click', () => {
+          this.allowImagesForIds.add(id);
+          this.render();
+        });
+      }
+    }
+
+    // Subscriptions tab actions
+    for (const btn of Array.from(this.root.querySelectorAll<HTMLButtonElement>('[data-sub-rate]'))) {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.subkey!;
+        const current = btn.dataset.current as SubscriptionFeedback;
+        const kind = btn.dataset.subRate as 'up' | 'down';
+        void this.toggleSubFeedback(key, current, kind);
+      });
+    }
+
+    for (const btn of Array.from(this.root.querySelectorAll<HTMLButtonElement>('[data-sub-rule]'))) {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.subkey!;
+        const rule = btn.dataset.subRule as 'include' | 'exclude' | 'auto';
+        void engine.setSubscriptionRule(key, rule).then(() => {
+          this.showToast('Updated sender rule in Gmail');
+          this.render();
+        });
+      });
+    }
+
+    // Modals
+    this.root.querySelector('#btn-close-modal')?.addEventListener('click', () => {
+      this.showSettingsModal = false;
+      this.showShortcutsModal = false;
+      this.render();
+    });
+    this.root.querySelector('#modal-backdrop')?.addEventListener('click', (ev) => {
+      if (ev.target === ev.currentTarget) {
+        this.showSettingsModal = false;
+        this.showShortcutsModal = false;
+        this.render();
+      }
+    });
+
+    this.root.querySelector<HTMLInputElement>('#chk-archive-on-read')?.addEventListener('change', (ev) => {
+      const checked = (ev.currentTarget as HTMLInputElement).checked;
+      void engine.updatePrefs({ archiveOnRead: checked }).then(() => {
+        this.showToast('Saved preference to Gmail');
+        this.render();
+      });
+    });
+
+    this.root.querySelector<HTMLInputElement>('#chk-always-images')?.addEventListener('change', (ev) => {
+      const checked = (ev.currentTarget as HTMLInputElement).checked;
+      void engine.updatePrefs({ alwaysLoadImages: checked }).then(() => {
+        this.showToast('Saved preference to Gmail');
+        this.render();
+      });
+    });
+
+    this.root.querySelector<HTMLSelectElement>('#sel-window-days')?.addEventListener('change', (ev) => {
+      const days = Number.parseInt((ev.currentTarget as HTMLSelectElement).value, 10) as WindowDays;
+      this.isRefreshing = true;
+      this.render();
+      void engine
+        .updatePrefs({ windowDays: days })
+        .then(() => {
+          this.showToast(`Loaded last ${days} days from Gmail`);
+        })
+        .finally(() => {
+          this.isRefreshing = false;
+          this.render();
+        });
+    });
+  }
+}
