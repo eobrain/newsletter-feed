@@ -155,6 +155,39 @@ export class NewsletterAppView {
     this.render();
   }
 
+  /**
+   * Run a Gmail-backed user action. Renders immediately (so optimistic label
+   * changes show at once), shows `success` or a `failure` toast with the
+   * error, and always re-renders when the action settles, so a rolled-back
+   * optimistic change is reflected on screen and no rejection goes unhandled.
+   */
+  private runAction(
+    action: () => Promise<unknown>,
+    opts: { failure: string; success?: string; onSuccess?: () => void; always?: () => void },
+  ): Promise<void> {
+    let pending: Promise<unknown>;
+    try {
+      pending = action();
+    } catch (err) {
+      pending = Promise.reject(err);
+    }
+    this.render();
+    return pending
+      .then(
+        () => {
+          opts.onSuccess?.();
+          if (opts.success) this.showToast(opts.success);
+        },
+        (err: unknown) => {
+          this.showToast(`${opts.failure}: ${err instanceof Error ? err.message : String(err)}`);
+        },
+      )
+      .finally(() => {
+        opts.always?.();
+        this.render();
+      });
+  }
+
   private showToast(msg: string): void {
     this.toastMessage = msg;
     if (this.toastTimer !== null) {
@@ -421,6 +454,35 @@ export class NewsletterAppView {
     }
   }
 
+  private toggleStar(id: string): void {
+    const engine = this.engine;
+    if (!engine) return;
+    void this.runAction(() => engine.toggleStar(id), { failure: 'Could not update star in Gmail' });
+  }
+
+  private toggleArchive(id: string, wasInInbox: boolean): void {
+    const engine = this.engine;
+    if (!engine) return;
+    void this.runAction(() => engine.toggleArchive(id), {
+      failure: wasInInbox ? 'Could not archive in Gmail' : 'Could not move back to Inbox',
+      success: wasInInbox ? 'Archived in Gmail' : 'Moved back to Inbox',
+    });
+  }
+
+  private toggleUnread(id: string, isUnread: boolean, markedUnreadToast: string): void {
+    const engine = this.engine;
+    if (!engine) return;
+    if (isUnread) {
+      void this.runAction(() => engine.markRead(id), { failure: 'Could not mark read in Gmail' });
+    } else {
+      this.pinnedJustReadId = null;
+      void this.runAction(() => engine.markUnread(id), {
+        failure: 'Could not mark unread in Gmail',
+        success: markedUnreadToast,
+      });
+    }
+  }
+
   private installKeyboardShortcuts(): void {
     window.addEventListener('keydown', (ev) => {
       if (!this.engine) return;
@@ -478,24 +540,13 @@ export class NewsletterAppView {
 
         if (ev.key === 'u') {
           ev.preventDefault();
-          if (msg.isUnread) {
-            void this.engine.markRead(id).then(() => this.render());
-          } else {
-            this.pinnedJustReadId = null;
-            void this.engine.markUnread(id).then(() => {
-              this.showToast('Marked unread in Gmail');
-              this.render();
-            });
-          }
+          this.toggleUnread(id, msg.isUnread, 'Marked unread in Gmail');
         } else if (ev.key === 'e') {
           ev.preventDefault();
-          void this.engine.toggleArchive(id).then(() => {
-            this.showToast(msg.isInInbox ? 'Archived in Gmail' : 'Moved back to Inbox');
-            this.render();
-          });
+          this.toggleArchive(id, msg.isInInbox);
         } else if (ev.key === 's') {
           ev.preventDefault();
-          void this.engine.toggleStar(id).then(() => this.render());
+          this.toggleStar(id);
         } else if (ev.key === '+' || ev.key === '=' || ev.key === ']') {
           ev.preventDefault();
           void this.toggleItemFeedback(id, 'up');
@@ -1352,7 +1403,9 @@ export class NewsletterAppView {
         window.clearTimeout(this.blendSaveTimer);
       }
       this.blendSaveTimer = window.setTimeout(() => {
-        void engine.updatePrefs({ blend: val }).then(() => this.render());
+        void this.runAction(() => engine.updatePrefs({ blend: val }), {
+          failure: 'Could not save ranking preference to Gmail',
+        });
       }, 220);
     });
 
@@ -1377,8 +1430,7 @@ export class NewsletterAppView {
     for (const starBtn of Array.from(this.root.querySelectorAll<HTMLButtonElement>('[data-quick-star]'))) {
       starBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        const id = starBtn.dataset.msgid!;
-        void engine.toggleStar(id).then(() => this.render());
+        this.toggleStar(starBtn.dataset.msgid!);
       });
     }
 
@@ -1421,36 +1473,26 @@ export class NewsletterAppView {
         });
 
         this.root.querySelector('#btn-toggle-star')?.addEventListener('click', () => {
-          void engine.toggleStar(id).then(() => this.render());
+          this.toggleStar(id);
         });
 
         this.root.querySelector('#btn-toggle-archive')?.addEventListener('click', () => {
-          const wasInInbox = msg.isInInbox;
-          void engine.toggleArchive(id).then(() => {
-            this.showToast(wasInInbox ? 'Archived in Gmail' : 'Moved back to Inbox');
-            this.render();
-          });
+          this.toggleArchive(id, msg.isInInbox);
         });
 
         this.root.querySelector('#btn-toggle-unread')?.addEventListener('click', () => {
-          if (msg.isUnread) {
-            void engine.markRead(id).then(() => this.render());
-          } else {
-            this.pinnedJustReadId = null;
-            void engine.markUnread(id).then(() => {
-              this.showToast('Marked unread — returned to main feed');
-              this.render();
-            });
-          }
+          this.toggleUnread(id, msg.isUnread, 'Marked unread — returned to main feed');
         });
 
         this.root.querySelector('#btn-not-newsletter')?.addEventListener('click', () => {
-          void engine.setSubscriptionRule(msg.sourceEncodedKey, 'exclude').then(() => {
-            this.selectedMessageId = null;
-            this.pinnedJustReadId = null;
-            this.mobileReadingOpen = false;
-            this.showToast(`Excluded "${msg.sourceTitle}" from newsletter feed`);
-            this.render();
+          void this.runAction(() => engine.setSubscriptionRule(msg.sourceEncodedKey, 'exclude'), {
+            failure: `Could not exclude "${msg.sourceTitle}"`,
+            success: `Excluded "${msg.sourceTitle}" from newsletter feed`,
+            onSuccess: () => {
+              this.selectedMessageId = null;
+              this.pinnedJustReadId = null;
+              this.mobileReadingOpen = false;
+            },
           });
         });
 
@@ -1475,9 +1517,9 @@ export class NewsletterAppView {
       btn.addEventListener('click', () => {
         const key = btn.dataset.subkey!;
         const rule = btn.dataset.subRule as 'include' | 'exclude' | 'auto';
-        void engine.setSubscriptionRule(key, rule).then(() => {
-          this.showToast('Updated sender rule in Gmail');
-          this.render();
+        void this.runAction(() => engine.setSubscriptionRule(key, rule), {
+          failure: 'Could not update sender rule in Gmail',
+          success: 'Updated sender rule in Gmail',
         });
       });
     }
@@ -1498,33 +1540,30 @@ export class NewsletterAppView {
 
     this.root.querySelector<HTMLInputElement>('#chk-archive-on-read')?.addEventListener('change', (ev) => {
       const checked = (ev.currentTarget as HTMLInputElement).checked;
-      void engine.updatePrefs({ archiveOnRead: checked }).then(() => {
-        this.showToast('Saved preference to Gmail');
-        this.render();
+      void this.runAction(() => engine.updatePrefs({ archiveOnRead: checked }), {
+        failure: 'Could not save preference to Gmail',
+        success: 'Saved preference to Gmail',
       });
     });
 
     this.root.querySelector<HTMLInputElement>('#chk-always-images')?.addEventListener('change', (ev) => {
       const checked = (ev.currentTarget as HTMLInputElement).checked;
-      void engine.updatePrefs({ alwaysLoadImages: checked }).then(() => {
-        this.showToast('Saved preference to Gmail');
-        this.render();
+      void this.runAction(() => engine.updatePrefs({ alwaysLoadImages: checked }), {
+        failure: 'Could not save preference to Gmail',
+        success: 'Saved preference to Gmail',
       });
     });
 
     this.root.querySelector<HTMLSelectElement>('#sel-window-days')?.addEventListener('change', (ev) => {
       const days = Number.parseInt((ev.currentTarget as HTMLSelectElement).value, 10) as WindowDays;
       this.isRefreshing = true;
-      this.render();
-      void engine
-        .updatePrefs({ windowDays: days })
-        .then(() => {
-          this.showToast(`Loaded last ${days} days from Gmail`);
-        })
-        .finally(() => {
+      void this.runAction(() => engine.updatePrefs({ windowDays: days }), {
+        failure: 'Could not load that window from Gmail',
+        success: `Loaded last ${days} days from Gmail`,
+        always: () => {
           this.isRefreshing = false;
-          this.render();
-        });
+        },
+      });
     });
   }
 }
