@@ -152,8 +152,38 @@ export function rankEmailsAndSubscriptions(
 
   const posTokenWeights = new Map<string, number>();
   const negTokenWeights = new Map<string, number>();
+  /** How many emails contributed each token (for leave-one-out vocabulary size). */
+  const tokenContributors = new Map<string, number>();
   let totalPosTokenMass = 0;
   let totalNegTokenMass = 0;
+
+  /**
+   * What each email added to the content model, so its own score can be
+   * computed with it left out entirely: per-token weight is `posW * tf` /
+   * `negW * tf`, summing to `posMass` / `negMass`.
+   */
+  interface TrainingContribution {
+    posW: number;
+    negW: number;
+    posMass: number;
+    negMass: number;
+  }
+  const contribById = new Map<string, TrainingContribution>();
+
+  function addToContentModel(id: string, tokens: Map<string, number>, posW: number, negW: number): void {
+    let posMass = 0;
+    let negMass = 0;
+    for (const [tok, tf] of tokens.entries()) {
+      posTokenWeights.set(tok, (posTokenWeights.get(tok) ?? 0) + posW * tf);
+      negTokenWeights.set(tok, (negTokenWeights.get(tok) ?? 0) + negW * tf);
+      tokenContributors.set(tok, (tokenContributors.get(tok) ?? 0) + 1);
+      posMass += posW * tf;
+      negMass += negW * tf;
+    }
+    totalPosTokenMass += posMass;
+    totalNegTokenMass += negMass;
+    contribById.set(id, { posW, negW, posMass, negMass });
+  }
 
   for (const m of newsletterMessages) {
     const tokens = extractWeightedTokens(m.subject, m.snippet);
@@ -171,14 +201,7 @@ export function rankEmailsAndSubscriptions(
     pub.neg += negContrib;
     pubAccum.set(m.sourceEncodedKey, pub);
 
-    // Also incorporate subscription-level thumbs up/down weakly into vocabulary learning
-    // when an email lacks conflicting item feedback
-    for (const [tok, tf] of tokens.entries()) {
-      posTokenWeights.set(tok, (posTokenWeights.get(tok) ?? 0) + posContrib * tf);
-      negTokenWeights.set(tok, (negTokenWeights.get(tok) ?? 0) + negContrib * tf);
-      totalPosTokenMass += posContrib * tf;
-      totalNegTokenMass += negContrib * tf;
-    }
+    addToContentModel(m.id, tokens, posContrib, negContrib);
   }
 
   // Also let subscription-level explicit ratings seed vocabulary slightly on cold start
@@ -186,20 +209,11 @@ export function rankEmailsAndSubscriptions(
     if (obsById.has(m.id)) continue;
     const subFb = ctx.getSubscriptionFeedback(m.sourceEncodedKey);
     if (subFb === 'neutral') continue;
-    const tokens = tokensById.get(m.id)!;
     const weight = 0.25;
-    for (const [tok, tf] of tokens.entries()) {
-      if (subFb === 'up') {
-        posTokenWeights.set(tok, (posTokenWeights.get(tok) ?? 0) + weight * tf);
-        totalPosTokenMass += weight * tf;
-      } else {
-        negTokenWeights.set(tok, (negTokenWeights.get(tok) ?? 0) + weight * tf);
-        totalNegTokenMass += weight * tf;
-      }
-    }
+    addToContentModel(m.id, tokensById.get(m.id)!, subFb === 'up' ? weight : 0, subFb === 'down' ? weight : 0);
   }
 
-  const vocabSize = Math.max(1, new Set([...posTokenWeights.keys(), ...negTokenWeights.keys()]).size);
+  const vocabSize = new Set([...posTokenWeights.keys(), ...negTokenWeights.keys()]).size;
   const smoothingKappa = 1.8;
 
   function computePubScore(encodedKey: string, excludeMsgId?: string): number {
@@ -233,31 +247,41 @@ export function rankEmailsAndSubscriptions(
   function computeTopicScore(
     email: EmailMessage,
   ): { score: number; topPositiveTerms: string[]; topNegativeTerms: string[] } {
-    if (totalPosTokenMass + totalNegTokenMass < 0.5) {
-      return { score: 0.5, topPositiveTerms: [], topNegativeTerms: [] };
-    }
-
     const tokens = tokensById.get(email.id) ?? extractWeightedTokens(email.subject, email.snippet);
-    if (tokens.size === 0) {
+
+    // Leave this email's own training contribution out of every count, so an
+    // email's rating (or its newsletter's cold-start seed) is not used to
+    // predict that same email.
+    const self = contribById.get(email.id);
+    const selfPosW = self?.posW ?? 0;
+    const selfNegW = self?.negW ?? 0;
+    const otherPosMass = Math.max(0, totalPosTokenMass - (self?.posMass ?? 0));
+    const otherNegMass = Math.max(0, totalNegTokenMass - (self?.negMass ?? 0));
+
+    if (otherPosMass + otherNegMass < 0.5 || tokens.size === 0) {
       return { score: 0.5, topPositiveTerms: [], topNegativeTerms: [] };
     }
 
-    const selfObs = obsById.get(email.id);
-    const selfPos = selfObs ? selfObs.weight * selfObs.target : 0;
-    const selfNeg = selfObs ? selfObs.weight * (1 - selfObs.target) : 0;
+    let otherVocabSize = vocabSize;
+    if (self) {
+      for (const tok of tokens.keys()) {
+        if (tokenContributors.get(tok) === 1) otherVocabSize--;
+      }
+    }
+    otherVocabSize = Math.max(1, otherVocabSize);
+
+    const adjTotalPos = Math.max(0.1, otherPosMass);
+    const adjTotalNeg = Math.max(0.1, otherNegMass);
 
     const scoredTerms: Array<{ term: string; lor: number }> = [];
 
     for (const [term, tf] of tokens.entries()) {
-      const pCount = Math.max(0, (posTokenWeights.get(term) ?? 0) - selfPos * tf);
-      const nCount = Math.max(0, (negTokenWeights.get(term) ?? 0) - selfNeg * tf);
+      const pCount = Math.max(0, (posTokenWeights.get(term) ?? 0) - selfPosW * tf);
+      const nCount = Math.max(0, (negTokenWeights.get(term) ?? 0) - selfNegW * tf);
       if (pCount + nCount < 0.35) continue;
 
-      const adjTotalPos = Math.max(0.1, totalPosTokenMass - selfPos * tf);
-      const adjTotalNeg = Math.max(0.1, totalNegTokenMass - selfNeg * tf);
-
-      const pRate = (pCount + smoothingKappa) / (adjTotalPos + vocabSize * smoothingKappa);
-      const nRate = (nCount + smoothingKappa) / (adjTotalNeg + vocabSize * smoothingKappa);
+      const pRate = (pCount + smoothingKappa) / (adjTotalPos + otherVocabSize * smoothingKappa);
+      const nRate = (nCount + smoothingKappa) / (adjTotalNeg + otherVocabSize * smoothingKappa);
       const lor = Math.log(pRate / nRate);
       scoredTerms.push({ term, lor });
     }
