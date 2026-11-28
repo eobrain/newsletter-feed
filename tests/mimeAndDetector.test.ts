@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { buildEmailMessage } from '../src/gmail/detector';
 import {
   decodeBase64UrlText,
+  decodeSnippetEntities,
   extractEmailBody,
   parseAddressHeader,
   parseUnsubscribeUrl,
@@ -177,5 +178,43 @@ describe('MIME decoding and newsletter detection', () => {
     expect(li2.isNewsletter).toBe(true);
     expect(li1.sourceEncodedKey).not.toBe(li2.sourceEncodedKey);
     expect(li1.sourceTitle).toBe('Luiza Jarovsky (LinkedIn)');
+  });
+});
+
+describe('decodeSnippetEntities', () => {
+  it('decodes common named and numeric entities and collapses whitespace', () => {
+    expect(decodeSnippetEntities('Tom &amp; Jerry&#39;s &quot;Q&nbsp;&amp;&nbsp;A&quot; &lt;3 &#x1F600;  \n done')).toBe(
+      'Tom & Jerry\'s "Q & A" <3 😀 done',
+    );
+    expect(decodeSnippetEntities('it&apos;s &#8212; fine')).toBe("it's — fine");
+  });
+
+  it('decodes each entity only once (no double-decoding of &amp;lt;)', () => {
+    expect(decodeSnippetEntities('a &amp;lt;b&amp;gt; &amp;amp; &amp;#39;')).toBe('a &lt;b&gt; &amp; &#39;');
+  });
+
+  it('never throws on invalid code points; they become U+FFFD', () => {
+    expect(decodeSnippetEntities('x &#99999999; y')).toBe('x � y');
+    expect(decodeSnippetEntities('x &#x110000; y')).toBe('x � y');
+    expect(decodeSnippetEntities('x &#999999999999999999999999; y')).toBe('x � y');
+    expect(decodeSnippetEntities('nul &#0; surrogate &#xD800;')).toBe('nul � surrogate �');
+  });
+
+  it('leaves unknown entities and bare ampersands untouched', () => {
+    expect(decodeSnippetEntities('AT&T &copy; &bogus; & more')).toBe('AT&T &copy; &bogus; & more');
+  });
+
+  it('buildEmailMessage survives a snippet with an invalid numeric entity', () => {
+    const msg = buildEmailMessage(
+      {
+        id: 'bad-entity',
+        threadId: 't',
+        labelIds: ['INBOX', 'UNREAD'],
+        snippet: 'Big news &#99999999; inside',
+        payload: { headers: [{ name: 'From', value: 'News <news@example.com>' }] },
+      },
+      { itemUpLabelId: null, itemDownLabelId: null, getRuleForKey: () => 'auto' },
+    );
+    expect(msg.snippet).toBe('Big news � inside');
   });
 });

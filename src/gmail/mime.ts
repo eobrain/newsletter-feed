@@ -57,17 +57,36 @@ export function base64UrlToStandardBase64(data: string): string {
 /** Decode HTML entities commonly present in Gmail `snippet` strings. */
 export function decodeSnippetEntities(snippet: string): string {
   if (!snippet) return '';
+  // Single pass, so text produced by one decode is never decoded again
+  // (`&amp;lt;` -> `&lt;`, not `<`).
   return snippet
-    .replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(Number.parseInt(dec, 10)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&nbsp;/g, ' ')
+    .replace(/&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z]+));/g, (match, dec?: string, hex?: string, name?: string) => {
+      if (dec !== undefined) return codePointToString(Number.parseInt(dec, 10));
+      if (hex !== undefined) return codePointToString(Number.parseInt(hex, 16));
+      return NAMED_SNIPPET_ENTITIES[name!.toLowerCase()] ?? match;
+    })
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+const NAMED_SNIPPET_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+};
+
+/**
+ * Like String.fromCodePoint, but never throws: out-of-range values, NUL and
+ * lone surrogates become U+FFFD, as an HTML parser would render them.
+ */
+function codePointToString(cp: number): string {
+  if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+    return '�';
+  }
+  return String.fromCodePoint(cp);
 }
 
 /**
