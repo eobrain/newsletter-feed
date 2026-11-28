@@ -526,6 +526,11 @@ export class NewsletterAppView {
   private installKeyboardShortcuts(): void {
     window.addEventListener('keydown', (ev) => {
       if (!this.engine) return;
+      // Leave browser/OS shortcuts (Ctrl+S, Cmd+E, Alt+[ ...) alone. AltGr is
+      // reported as Ctrl+Alt on some platforms and is how many layouts type
+      // `[` and `]`, so it still counts as a plain key.
+      const altGr = ev.getModifierState?.('AltGraph') ?? false;
+      if (ev.metaKey || ((ev.ctrlKey || ev.altKey) && !altGr)) return;
       const target = ev.target as HTMLElement | null;
       if (
         target &&
@@ -570,7 +575,7 @@ export class NewsletterAppView {
       } else if (ev.key === 'k') {
         ev.preventDefault();
         this.stepSelection(-1);
-      } else if (ev.key === 'r' && !ev.metaKey && !ev.ctrlKey) {
+      } else if (ev.key === 'r') {
         ev.preventDefault();
         void this.handleRefresh();
       } else if (this.selectedMessageId) {

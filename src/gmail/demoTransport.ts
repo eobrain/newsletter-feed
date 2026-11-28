@@ -268,13 +268,14 @@ export class DemoMailTransport implements MailTransport {
       .map((m) => ({ id: m.id, threadId: m.threadId }));
   }
 
-  async listMessageIdsByQuery(query: string): Promise<string[]> {
+  async listMessageIdsByQuery(query: string, _maxResults?: number, labelIds: string[] = []): Promise<string[]> {
     const wantUnread = query.includes('is:unread');
     const wantStarred = query.includes('is:starred');
     const wantInbox = query.includes('in:inbox');
     return Array.from(this.messages.values())
       .filter((m) => {
         const ids = m.labelIds ?? [];
+        if (!labelIds.every((l) => ids.includes(l))) return false;
         if (wantUnread && !ids.includes('UNREAD')) return false;
         if (wantStarred && !ids.includes('STARRED')) return false;
         if (wantInbox && !ids.includes('INBOX')) return false;
