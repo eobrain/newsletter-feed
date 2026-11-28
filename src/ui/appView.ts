@@ -88,6 +88,10 @@ export function replaceChildrenKeeping(
   return true;
 }
 
+function skippedMessagesNote(count: number): string {
+  return `${count} message${count === 1 ? '' : 's'} could not be loaded`;
+}
+
 export function formatRelativeTime(timestampMs: number, nowMs = Date.now()): string {
   if (!timestampMs) return '';
   const diffSec = Math.max(0, Math.round((nowMs - timestampMs) / 1000));
@@ -229,6 +233,10 @@ export class NewsletterAppView {
     });
     this.syncProgress = null;
     this.render();
+    const skipped = engine.getSkippedMessageCount();
+    if (skipped > 0) {
+      this.showToast(`${skippedMessagesNote(skipped)}; they will be retried on the next sync`);
+    }
   }
 
   private async handleSignOut(): Promise<void> {
@@ -250,7 +258,8 @@ export class NewsletterAppView {
     this.render();
     try {
       await this.engine.refresh();
-      this.showToast('Synced with Gmail');
+      const skipped = this.engine.getSkippedMessageCount();
+      this.showToast(skipped > 0 ? `Synced with Gmail (${skippedMessagesNote(skipped)})` : 'Synced with Gmail');
     } catch (err) {
       this.showToast(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
