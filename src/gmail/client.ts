@@ -47,7 +47,7 @@ export function assertSafeLabelMutation(addLabelIds: string[], removeLabelIds: s
   }
 }
 
-class ConcurrencyGate {
+export class ConcurrencyGate {
   private active = 0;
   private readonly queue: Array<() => void> = [];
 
@@ -55,15 +55,23 @@ class ConcurrencyGate {
 
   async run<T>(fn: () => Promise<T>): Promise<T> {
     if (this.active >= this.limit) {
+      // The releasing task hands its slot straight to us (see below), so
+      // `active` already counts this task when we wake.
       await new Promise<void>((resolve) => this.queue.push(resolve));
+    } else {
+      this.active++;
     }
-    this.active++;
     try {
       return await fn();
     } finally {
-      this.active--;
       const next = this.queue.shift();
-      if (next) next();
+      if (next) {
+        // Transfer the slot without decrementing. Decrementing first would
+        // let a caller arriving before `next` resumes take the slot too.
+        next();
+      } else {
+        this.active--;
+      }
     }
   }
 }
@@ -228,11 +236,12 @@ export class GmailRestTransport implements MailTransport {
     return out.slice(0, maxResults);
   }
 
-  async listMessageIdsByQuery(query: string, maxResults = 250): Promise<string[]> {
+  async listMessageIdsByQuery(query: string, maxResults = 250, labelIds: string[] = []): Promise<string[]> {
     const params = new URLSearchParams({
       q: query,
       maxResults: String(Math.min(500, maxResults)),
     });
+    for (const id of labelIds) params.append('labelIds', id);
     const res = await this.requestJson<{ messages?: { id: string }[] }>(
       `/messages?${params.toString()}`,
     );

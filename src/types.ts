@@ -131,7 +131,8 @@ export interface MailTransport {
   createLabel(name: string): Promise<GmailLabel>;
   renameLabel(id: string, newName: string): Promise<GmailLabel>;
   listRecentMessages(windowDays: number, maxResults?: number): Promise<{ id: string; threadId: string }[]>;
-  listMessageIdsByQuery(query: string, maxResults?: number): Promise<string[]>;
+  /** Ids matching the Gmail search `query` that also carry every label in `labelIds`. */
+  listMessageIdsByQuery(query: string, maxResults?: number, labelIds?: string[]): Promise<string[]>;
   getMessageMetadata(id: string): Promise<RawGmailMessage>;
   getMessageFull(id: string): Promise<RawGmailMessage>;
   getAttachment(messageId: string, attachmentId: string): Promise<string>;

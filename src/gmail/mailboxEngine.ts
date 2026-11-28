@@ -198,11 +198,20 @@ export class MailboxEngine {
     const prefs = this.stateStore.getPrefs();
 
     const baseFilter = `newer_than:${prefs.windowDays}d -in:chats -in:drafts -in:sent -in:trash -in:spam`;
-    const [stubs, unreadIds, starredIds, inboxIds] = await Promise.all([
+    // Liked/Disliked are hidden user labels; list them by id (Gmail search
+    // syntax for nested label names is fragile). Skip a label that does not
+    // exist yet: no message can carry it.
+    const upId = this.stateStore.getItemUpLabelId();
+    const downId = this.stateStore.getItemDownLabelId();
+    const idsWithLabel = (labelId: string | null): Promise<string[] | null> =>
+      labelId ? this.transport.listMessageIdsByQuery(baseFilter, 250, [labelId]) : Promise.resolve(null);
+    const [stubs, unreadIds, starredIds, inboxIds, upIds, downIds] = await Promise.all([
       this.transport.listRecentMessages(prefs.windowDays, 180),
       this.transport.listMessageIdsByQuery(`is:unread ${baseFilter}`, 250),
       this.transport.listMessageIdsByQuery(`is:starred ${baseFilter}`, 250),
       this.transport.listMessageIdsByQuery(`in:inbox ${baseFilter}`, 250),
+      idsWithLabel(upId),
+      idsWithLabel(downId),
     ]);
 
     const currentWindowSet = new Set(stubs.map((s) => s.id));
@@ -223,19 +232,24 @@ export class MailboxEngine {
       }
     }
 
-    // Reconcile UNREAD, STARRED, INBOX system labels on already-cached messages
-    const unreadSet = new Set(unreadIds);
-    const starredSet = new Set(starredIds);
-    const inboxSet = new Set(inboxIds);
+    // Reconcile UNREAD, STARRED, INBOX and the Liked/Disliked labels on
+    // already-cached messages, so changes made elsewhere (Gmail, another
+    // device) show up after a sync.
+    const reconciled = new Map<string, Set<string>>([
+      ['UNREAD', new Set(unreadIds)],
+      ['STARRED', new Set(starredIds)],
+      ['INBOX', new Set(inboxIds)],
+    ]);
+    if (upId && upIds) reconciled.set(upId, new Set(upIds));
+    if (downId && downIds) reconciled.set(downId, new Set(downIds));
 
+    const newIdSet = new Set(newIds);
     for (const [id, raw] of this.rawMetadataById.entries()) {
-      if (newIds.includes(id)) continue;
-      const nextLabels = new Set(
-        (raw.labelIds ?? []).filter((l) => l !== 'UNREAD' && l !== 'STARRED' && l !== 'INBOX'),
-      );
-      if (unreadSet.has(id)) nextLabels.add('UNREAD');
-      if (starredSet.has(id)) nextLabels.add('STARRED');
-      if (inboxSet.has(id)) nextLabels.add('INBOX');
+      if (newIdSet.has(id)) continue;
+      const nextLabels = new Set((raw.labelIds ?? []).filter((l) => !reconciled.has(l)));
+      for (const [labelId, holders] of reconciled) {
+        if (holders.has(id)) nextLabels.add(labelId);
+      }
       raw.labelIds = Array.from(nextLabels);
     }
 
