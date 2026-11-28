@@ -50,6 +50,10 @@ describe('HTML sanitizer & non-deletion / Gmail-only-state safety guarantees', (
     expect(blocked.srcdoc).not.toContain('javascript:');
     expect(blocked.srcdoc).not.toMatch(/http-equiv="refresh"/i);
     expect(blocked.srcdoc).not.toContain('evil.example');
+    const blockedDoc = new DOMParser().parseFromString(blocked.srcdoc, 'text/html');
+    const httpEquivMetas = blockedDoc.querySelectorAll('meta[http-equiv]');
+    expect(httpEquivMetas).toHaveLength(1);
+    expect(httpEquivMetas[0].getAttribute('http-equiv')).toBe('Content-Security-Policy');
     expect(blocked.srcdoc).not.toContain('tracker.example');
     expect(blocked.srcdoc).not.toContain('cdn.example/chart.png');
     expect(blocked.srcdoc).toContain('[Image: Quarterly chart]');
@@ -204,5 +208,48 @@ describe('HTML sanitizer remote media & CSP', () => {
   it('applies the plain-text and empty-body paths too', () => {
     const plain = sanitizeEmailToSrcdoc({ html: null, text: 'hello', allowRemoteImages: false, darkMode: false });
     expect(plain.srcdoc).toContain(buildEmailCsp(false));
+  });
+
+  it('preserves SVG <a xlink:href> and <area href> links without counting them as blocked fetches, and opens them in a new tab', () => {
+    const linkHtml = `
+      <svg><a xlink:href="https://good.example/svg-post"><text>Diagram</text></a></svg>
+      <map name="hero"><area href="https://good.example/map-post" alt="Region" /></map>
+    `;
+    const { srcdoc, blockedRemoteImageCount } = sanitizeEmailToSrcdoc({
+      html: linkHtml,
+      text: null,
+      allowRemoteImages: false,
+      darkMode: false,
+    });
+
+    expect(blockedRemoteImageCount).toBe(0);
+    const doc = new DOMParser().parseFromString(srcdoc, 'text/html');
+    const svgLink = doc.querySelector('svg a');
+    const areaLink = doc.querySelector('area');
+
+    expect(svgLink?.getAttribute('xlink:href')).toBe('https://good.example/svg-post');
+    expect(svgLink?.getAttribute('target')).toBe('_blank');
+    expect(svgLink?.getAttribute('rel')).toBe('noopener noreferrer');
+
+    expect(areaLink?.getAttribute('href')).toBe('https://good.example/map-post');
+    expect(areaLink?.getAttribute('target')).toBe('_blank');
+    expect(areaLink?.getAttribute('rel')).toBe('noopener noreferrer');
+  });
+
+  it('strips disallowed schemes in bare-string image-set() while keeping safe data: raster images', () => {
+    const cssHtml = `
+      <div id="bad" style="background-image: image-set('data:image/svg+xml,<svg/>' 1x)">a</div>
+      <div id="good" style="background-image: image-set('data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==' 1x)">b</div>
+    `;
+    const { srcdoc, blockedRemoteImageCount } = sanitizeEmailToSrcdoc({
+      html: cssHtml,
+      text: null,
+      allowRemoteImages: false,
+      darkMode: false,
+    });
+
+    expect(blockedRemoteImageCount).toBe(0);
+    expect(srcdoc).not.toContain('image/svg+xml');
+    expect(srcdoc).toContain('data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==');
   });
 });

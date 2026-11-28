@@ -34,6 +34,7 @@ const URL_ATTRIBUTES = ['href', 'src', 'xlink:href', 'action', 'formaction', 'po
 /** Attributes whose remote URL is fetched automatically when the document renders. */
 const REMOTE_FETCH_ATTRIBUTES = ['src', 'poster', 'href', 'xlink:href', 'background', 'data'];
 const LINK_TAGS: ReadonlySet<string> = new Set(['a', 'area']);
+const LINK_ATTRIBUTES: ReadonlySet<string> = new Set(['href', 'xlink:href']);
 
 /**
  * Content-Security-Policy for the rendered email document. This is the
@@ -86,8 +87,18 @@ function stripCssRemoteUrls(cssText: string, onBlocked: () => void): string {
   const withoutImageSets = cssText.replace(
     /(?:-webkit-)?image-set\(([^()]*(?:\([^()]*\)[^()]*)*)\)/gi,
     (full, args: string) => {
-      if (/(['"])\s*(?:https?:)?\/\//i.test(args) || /url\(\s*['"]?\s*(?:https?:)?\/\//i.test(args)) {
+      const candidates: string[] = [];
+      for (const m of args.matchAll(/(['"])(.*?)\1/g)) {
+        candidates.push(m[2].trim());
+      }
+      for (const m of args.matchAll(/url\(\s*(['"]?)(.*?)\1\s*\)/gi)) {
+        candidates.push(m[2].trim());
+      }
+      if (candidates.some(isRemoteHttpUrl)) {
         onBlocked();
+        return 'none';
+      }
+      if (candidates.some(isDangerousScheme)) {
         return 'none';
       }
       return full;
@@ -208,10 +219,10 @@ export function sanitizeEmailToSrcdoc(params: {
         }
       }
 
-      // Open safe links in a new tab
-      if (tag === 'a') {
-        const href = el.getAttribute('href');
-        if (href && !href.startsWith('#')) {
+      // Open safe links (including <area> image maps and SVG <a xlink:href>) in a new tab
+      if (LINK_TAGS.has(tag)) {
+        const href = el.getAttribute('href') ?? el.getAttribute('xlink:href');
+        if (href && !href.trim().startsWith('#')) {
           el.setAttribute('target', '_blank');
           el.setAttribute('rel', 'noopener noreferrer');
         }
@@ -255,10 +266,10 @@ export function sanitizeEmailToSrcdoc(params: {
 
         // Any other attribute that makes the browser fetch a remote resource:
         // <video poster/src>, <audio src>, <track src>, <svg><image href>, <use href>,
-        // legacy `background`, etc. Links (`<a>`/`<area>` href) only load on click.
+        // legacy `background`, etc. Links (`<a>`/`<area>` href/xlink:href) only load on click.
         let blockedHere = false;
         for (const attrName of REMOTE_FETCH_ATTRIBUTES) {
-          if (attrName === 'href' && LINK_TAGS.has(tag)) continue;
+          if (LINK_ATTRIBUTES.has(attrName) && LINK_TAGS.has(tag)) continue;
           const value = el.getAttribute(attrName);
           if (value && isRemoteHttpUrl(value)) {
             el.removeAttribute(attrName);
