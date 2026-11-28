@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { GMAIL_MODIFY_SCOPE } from '../src/auth/googleAuth';
 import { GmailRestTransport, assertSafeLabelMutation } from '../src/gmail/client';
-import { sanitizeEmailToSrcdoc } from '../src/sanitize/htmlSanitizer';
+import { buildEmailCsp, sanitizeEmailToSrcdoc } from '../src/sanitize/htmlSanitizer';
 
 function collectTsFiles(dir: string): string[] {
   const out: string[] = [];
@@ -48,7 +48,8 @@ describe('HTML sanitizer & non-deletion / Gmail-only-state safety guarantees', (
     expect(blocked.srcdoc).not.toContain('<script');
     expect(blocked.srcdoc).not.toContain('onclick');
     expect(blocked.srcdoc).not.toContain('javascript:');
-    expect(blocked.srcdoc).not.toContain('http-equiv');
+    expect(blocked.srcdoc).not.toMatch(/http-equiv="refresh"/i);
+    expect(blocked.srcdoc).not.toContain('evil.example');
     expect(blocked.srcdoc).not.toContain('tracker.example');
     expect(blocked.srcdoc).not.toContain('cdn.example/chart.png');
     expect(blocked.srcdoc).toContain('[Image: Quarterly chart]');
@@ -137,5 +138,71 @@ describe('HTML sanitizer <style> hardening', () => {
     const { srcdoc } = sanitizeEmailToSrcdoc({ html, text: null, allowRemoteImages: false, darkMode: false });
 
     expect(srcdoc).toContain('.hero { color: #123456; font-weight: bold; }');
+  });
+});
+
+describe('HTML sanitizer remote media & CSP', () => {
+  const remoteMediaHtml = `
+    <video poster="https://t.example/poster.jpg" src="https://t.example/v.mp4">
+      <source src="https://t.example/v2.mp4" type="video/mp4" />
+      <track src="https://t.example/subs.vtt" />
+    </video>
+    <audio src="https://t.example/a.mp3"></audio>
+    <svg><image href="https://t.example/svg.png" /><image xlink:href="https://t.example/svg2.png" /><use href="https://t.example/sprite.svg#i" /></svg>
+    <div style="background-image: image-set('https://t.example/is.png' 1x)">a</div>
+    <div style="background-image: -webkit-image-set(url(https://t.example/wis.png) 1x)">b</div>
+    <a href="https://good.example/article">Read more</a>
+  `;
+
+  it('strips remote poster/src/href fetches and image-set() when images are blocked', () => {
+    const { srcdoc, blockedRemoteImageCount } = sanitizeEmailToSrcdoc({
+      html: remoteMediaHtml,
+      text: null,
+      allowRemoteImages: false,
+      darkMode: false,
+    });
+
+    expect(srcdoc).not.toMatch(/t\.example/);
+    expect(blockedRemoteImageCount).toBeGreaterThanOrEqual(8);
+    // Ordinary links are not fetches and must survive
+    expect(srcdoc).toContain('https://good.example/article');
+  });
+
+  it('keeps remote media when the user allows remote content', () => {
+    const { srcdoc } = sanitizeEmailToSrcdoc({
+      html: remoteMediaHtml,
+      text: null,
+      allowRemoteImages: true,
+      darkMode: false,
+    });
+
+    expect(srcdoc).toContain('https://t.example/poster.jpg');
+    expect(srcdoc).toContain('https://t.example/svg.png');
+  });
+
+  it('emits a CSP meta that forbids remote fetches unless remote content is allowed', () => {
+    const blocked = sanitizeEmailToSrcdoc({ html: '<p>x</p>', text: null, allowRemoteImages: false, darkMode: false });
+    const doc = new DOMParser().parseFromString(blocked.srcdoc, 'text/html');
+    const meta = doc.head.querySelector('meta[http-equiv="Content-Security-Policy"]');
+
+    expect(meta?.getAttribute('content')).toBe(buildEmailCsp(false));
+    // CSP must precede every <style> so it applies before anything loads
+    expect(doc.head.firstElementChild?.nextElementSibling).toBe(meta);
+
+    const blockedCsp = buildEmailCsp(false);
+    expect(blockedCsp).toContain("default-src 'none'");
+    expect(blockedCsp).toContain('img-src data:;');
+    expect(blockedCsp).toContain("media-src 'none'");
+    expect(blockedCsp).not.toMatch(/https:/);
+
+    const allowedCsp = buildEmailCsp(true);
+    expect(allowedCsp).toContain('img-src data: https: http:');
+    expect(allowedCsp).toContain('media-src https: http:');
+    expect(allowedCsp).not.toMatch(/script-src|connect-src/);
+  });
+
+  it('applies the plain-text and empty-body paths too', () => {
+    const plain = sanitizeEmailToSrcdoc({ html: null, text: 'hello', allowRemoteImages: false, darkMode: false });
+    expect(plain.srcdoc).toContain(buildEmailCsp(false));
   });
 });
