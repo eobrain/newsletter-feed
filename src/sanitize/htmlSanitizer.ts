@@ -5,7 +5,9 @@
  * Defense-in-depth:
  * 1. Strips active content (`<script>`, `<object>`, `<embed>`, `<form>`, `<meta>`, `<iframe>`, etc.).
  * 2. Strips event handlers (`on*`) and dangerous URI schemes (`javascript:`, `vbscript:`, `data:text/html`).
- * 3. Blocks remote `http(s)` images and tracking pixels by default until allowed.
+ * 3. Blocks remote `http(s)` images, media, and tracking pixels by default until allowed.
+ * 4. Adds a Content-Security-Policy `<meta>` so the browser refuses any remote
+ *    fetch the markup pass missed.
  */
 
 const FORBIDDEN_TAGS = [
@@ -28,6 +30,30 @@ const FORBIDDEN_TAGS = [
 ];
 
 const URL_ATTRIBUTES = ['href', 'src', 'xlink:href', 'action', 'formaction', 'poster', 'background'];
+
+/** Attributes whose remote URL is fetched automatically when the document renders. */
+const REMOTE_FETCH_ATTRIBUTES = ['src', 'poster', 'href', 'xlink:href', 'background', 'data'];
+const LINK_TAGS: ReadonlySet<string> = new Set(['a', 'area']);
+const LINK_ATTRIBUTES: ReadonlySet<string> = new Set(['href', 'xlink:href']);
+
+/**
+ * Content-Security-Policy for the rendered email document. This is the
+ * backstop for anything the DOM/regex pass above misses (CSS escapes such as
+ * `u\72l(...)`, `@\69mport`, unknown elements): with remote content blocked,
+ * the browser itself refuses every network fetch except `data:` images.
+ */
+export function buildEmailCsp(allowRemoteContent: boolean): string {
+  const remote = allowRemoteContent ? ' https: http:' : '';
+  return [
+    "default-src 'none'",
+    `img-src data:${remote}`,
+    `media-src${allowRemoteContent ? remote : " 'none'"}`,
+    `font-src data:${remote}`,
+    "style-src 'unsafe-inline'",
+    "base-uri 'none'",
+    "form-action 'none'",
+  ].join('; ');
+}
 
 function isDangerousScheme(url: string): boolean {
   const cleaned = url.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
@@ -57,7 +83,28 @@ function isLikelyTrackingPixel(el: Element): boolean {
 }
 
 function stripCssRemoteUrls(cssText: string, onBlocked: () => void): string {
-  return cssText.replace(/url\(\s*(['"]?)(.*?)\1\s*\)/gi, (full, _quote: string, rawUrl: string) => {
+  // `image-set()` accepts bare strings as well as url(), e.g. image-set("https://x/a.png" 1x)
+  const withoutImageSets = cssText.replace(
+    /(?:-webkit-)?image-set\(([^()]*(?:\([^()]*\)[^()]*)*)\)/gi,
+    (full, args: string) => {
+      const candidates: string[] = [];
+      for (const m of args.matchAll(/(['"])(.*?)\1/g)) {
+        candidates.push(m[2].trim());
+      }
+      for (const m of args.matchAll(/url\(\s*(['"]?)(.*?)\1\s*\)/gi)) {
+        candidates.push(m[2].trim());
+      }
+      if (candidates.some(isRemoteHttpUrl)) {
+        onBlocked();
+        return 'none';
+      }
+      if (candidates.some(isDangerousScheme)) {
+        return 'none';
+      }
+      return full;
+    },
+  );
+  return withoutImageSets.replace(/url\(\s*(['"]?)(.*?)\1\s*\)/gi, (full, _quote: string, rawUrl: string) => {
     const trimmed = rawUrl.trim();
     if (isDangerousScheme(trimmed)) {
       return 'none';
@@ -172,10 +219,10 @@ export function sanitizeEmailToSrcdoc(params: {
         }
       }
 
-      // Open safe links in a new tab
-      if (tag === 'a') {
-        const href = el.getAttribute('href');
-        if (href && !href.startsWith('#')) {
+      // Open safe links (including <area> image maps and SVG <a xlink:href>) in a new tab
+      if (LINK_TAGS.has(tag)) {
+        const href = el.getAttribute('href') ?? el.getAttribute('xlink:href');
+        if (href && !href.trim().startsWith('#')) {
           el.setAttribute('target', '_blank');
           el.setAttribute('rel', 'noopener noreferrer');
         }
@@ -210,18 +257,26 @@ export function sanitizeEmailToSrcdoc(params: {
 
         if (tag === 'source') {
           const srcset = el.getAttribute('srcset') || '';
-          if (/https?:\/\/|\/\//i.test(srcset)) {
+          if (/https?:\/\/|\/\//i.test(srcset) || isRemoteHttpUrl(el.getAttribute('src') || '')) {
             blockedRemoteImageCount++;
             el.remove();
             continue;
           }
         }
 
-        const bg = el.getAttribute('background');
-        if (bg && isRemoteHttpUrl(bg)) {
-          blockedRemoteImageCount++;
-          el.removeAttribute('background');
+        // Any other attribute that makes the browser fetch a remote resource:
+        // <video poster/src>, <audio src>, <track src>, <svg><image href>, <use href>,
+        // legacy `background`, etc. Links (`<a>`/`<area>` href/xlink:href) only load on click.
+        let blockedHere = false;
+        for (const attrName of REMOTE_FETCH_ATTRIBUTES) {
+          if (LINK_ATTRIBUTES.has(attrName) && LINK_TAGS.has(tag)) continue;
+          const value = el.getAttribute(attrName);
+          if (value && isRemoteHttpUrl(value)) {
+            el.removeAttribute(attrName);
+            blockedHere = true;
+          }
         }
+        if (blockedHere) blockedRemoteImageCount++;
       } else if (tag === 'img') {
         el.setAttribute('referrerpolicy', 'no-referrer');
         el.setAttribute('loading', 'lazy');
@@ -247,6 +302,7 @@ export function sanitizeEmailToSrcdoc(params: {
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="${buildEmailCsp(allowRemoteImages)}" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <style>
   html, body {
