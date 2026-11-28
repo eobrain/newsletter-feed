@@ -74,7 +74,11 @@ function sleep(ms: number): Promise<void> {
 
 export interface GmailClientOptions {
   getAccessToken: () => Promise<string>;
-  onUnauthorized?: () => Promise<string | null>;
+  /**
+   * Gmail answered 401 for `rejectedToken`. Return a fresh token to retry
+   * once, or null to fail the request.
+   */
+  onUnauthorized?: (rejectedToken: string) => Promise<string | null>;
   fetchImpl?: typeof fetch;
   maxConcurrency?: number;
 }
@@ -123,7 +127,7 @@ export class GmailRestTransport implements MailTransport {
 
         if (resp.status === 401 && !refreshedAfter401 && this.opts.onUnauthorized) {
           refreshedAfter401 = true;
-          const renewed = await this.opts.onUnauthorized();
+          const renewed = await this.opts.onUnauthorized(token);
           if (renewed) {
             continue;
           }

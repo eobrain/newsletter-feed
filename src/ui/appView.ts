@@ -137,6 +137,9 @@ export class NewsletterAppView {
   private syncProgress: SyncProgress | null = null;
   private isRefreshing = false;
   private authError: string | null = null;
+  /** The Google token could not be renewed silently; show the sign-in-again banner. */
+  private sessionExpired = false;
+  private isReauthenticating = false;
   private showClientIdOverride = false;
   private showSettingsModal = false;
   private showShortcutsModal = false;
@@ -148,6 +151,11 @@ export class NewsletterAppView {
 
   constructor(private readonly root: HTMLElement) {
     this.auth = new GoogleAuthSession(resolveConfiguredClientId());
+    this.auth.onReauthRequired(() => {
+      if (!this.engine || this.engine.transport.isDemo || this.sessionExpired) return;
+      this.sessionExpired = true;
+      this.render();
+    });
     this.installKeyboardShortcuts();
   }
 
@@ -231,7 +239,7 @@ export class NewsletterAppView {
       await this.auth.requestInteractiveSignIn();
       const transport = new GmailRestTransport({
         getAccessToken: () => this.auth.getValidAccessToken(),
-        onUnauthorized: () => this.auth.trySilentRefresh(),
+        onUnauthorized: (rejected) => this.auth.handleUnauthorized(rejected),
       });
       await this.startSessionWithTransport(new MailboxEngine(transport));
     } catch (err) {
@@ -250,6 +258,7 @@ export class NewsletterAppView {
 
   private async startSessionWithTransport(engine: MailboxEngine): Promise<void> {
     this.engine = engine;
+    this.sessionExpired = false;
     this.activeTab = 'feed';
     this.selectedMessageId = null;
     this.pinnedJustReadId = null;
@@ -277,11 +286,42 @@ export class NewsletterAppView {
       await this.auth.signOut();
     }
     this.engine = null;
+    this.sessionExpired = false;
     this.selectedMessageId = null;
     this.pinnedJustReadId = null;
     this.currentBody = null;
     this.allowImagesForIds.clear();
     this.render();
+  }
+
+  /**
+   * "Sign in again" after the session expired. Runs from the click so the
+   * Google popup is allowed. If a different account was picked, the loaded
+   * mailbox belongs to someone else, so start a fresh session for it.
+   */
+  private async handleReauthenticate(): Promise<void> {
+    const engine = this.engine;
+    if (!engine || this.isReauthenticating) return;
+    this.isReauthenticating = true;
+    this.render();
+    try {
+      await this.auth.reauthenticate();
+      const profile = await engine.transport.getProfile();
+      this.sessionExpired = false;
+      if (profile.emailAddress.toLowerCase() !== engine.getUserEmail().toLowerCase()) {
+        this.isReauthenticating = false;
+        await this.startSessionWithTransport(new MailboxEngine(engine.transport));
+        this.showToast(`Signed in as ${profile.emailAddress}`);
+        return;
+      }
+      this.isReauthenticating = false;
+      await this.handleRefresh();
+    } catch (err) {
+      this.showToast(`Could not sign in again: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.isReauthenticating = false;
+      this.render();
+    }
   }
 
   private async handleRefresh(): Promise<void> {
@@ -750,6 +790,19 @@ export class NewsletterAppView {
           </button>
         </div>
       </header>
+
+      ${
+        this.sessionExpired
+          ? `
+            <div class="session-banner" role="alert">
+              <span>Your Google session expired. Changes can't be saved to Gmail until you sign in again.</span>
+              <button id="btn-reauth" class="btn-primary" type="button" ${this.isReauthenticating ? 'disabled' : ''}>
+                ${this.isReauthenticating ? 'Signing in…' : 'Sign in again'}
+              </button>
+            </div>
+          `
+          : ''
+      }
 
       <div class="workspace ${this.mobileReadingOpen && this.selectedMessageId ? 'mobile-reading' : ''}">
         ${
@@ -1431,6 +1484,9 @@ export class NewsletterAppView {
     });
     this.root.querySelector('#btn-signout')?.addEventListener('click', () => {
       void this.handleSignOut();
+    });
+    this.root.querySelector('#btn-reauth')?.addEventListener('click', () => {
+      void this.handleReauthenticate();
     });
     this.root.querySelector('#btn-settings')?.addEventListener('click', () => {
       this.showSettingsModal = true;

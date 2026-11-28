@@ -55,11 +55,25 @@ export function resolveConfiguredClientId(): string {
   return DEFAULT_GOOGLE_CLIENT_ID;
 }
 
+/** Thrown when the token expired and could not be renewed without the user. */
+export class SessionExpiredError extends Error {
+  constructor() {
+    super('Session expired. Please sign in with Google again.');
+    this.name = 'SessionExpiredError';
+  }
+}
+
+/** A silent renewal that has not answered within this time is treated as failed. */
+export const SILENT_RENEWAL_TIMEOUT_MS = 20_000;
+
 export class GoogleAuthSession {
   private accessToken: string | null = null;
   private expiresAtMs = 0;
   private userEmailHint: string | undefined;
   private clientId: string;
+  /** In-flight silent renewal, shared by every caller that needs a new token. */
+  private renewal: Promise<string | null> | null = null;
+  private reauthListener: (() => void) | null = null;
 
   constructor(initialClientId: string) {
     this.clientId = initialClientId.trim();
@@ -75,6 +89,15 @@ export class GoogleAuthSession {
 
   setUserEmailHint(email: string): void {
     this.userEmailHint = email;
+  }
+
+  /**
+   * Called (once per failure) when the token could not be renewed silently,
+   * so the UI can offer an interactive sign-in. That must start from a user
+   * gesture, or the browser blocks the Google popup.
+   */
+  onReauthRequired(listener: (() => void) | null): void {
+    this.reauthListener = listener;
   }
 
   isAuthenticated(): boolean {
@@ -95,23 +118,72 @@ export class GoogleAuthSession {
     return this.requestToken({ prompt: 'select_account' });
   }
 
+  /**
+   * Interactive renewal for the same account after the session expired. Call
+   * from a click handler.
+   */
+  reauthenticate(): Promise<string> {
+    return this.requestToken({ prompt: '', hint: this.userEmailHint });
+  }
+
   async getValidAccessToken(): Promise<string> {
     if (this.accessToken && Date.now() < this.expiresAtMs - 30_000) {
       return this.accessToken;
     }
-    // Attempt silent renewal if we have an email hint
-    const renewed = await this.trySilentRefresh();
+    const renewed = await this.renewSilently();
     if (renewed) return renewed;
-    throw new Error('Session expired. Please sign in with Google again.');
+    throw new SessionExpiredError();
   }
 
-  async trySilentRefresh(): Promise<string | null> {
-    if (!this.clientId || !this.userEmailHint) return null;
-    try {
-      return await this.requestToken({ prompt: '', hint: this.userEmailHint });
-    } catch {
-      return null;
+  /**
+   * Gmail rejected `rejectedToken` with 401. If another request already
+   * renewed it, use that token; otherwise drop it and renew once for all
+   * callers. Resolves to `null` if the user has to sign in again.
+   */
+  async handleUnauthorized(rejectedToken: string): Promise<string | null> {
+    if (this.accessToken && this.accessToken !== rejectedToken && this.isAuthenticated()) {
+      return this.accessToken;
     }
+    if (this.accessToken === rejectedToken) {
+      this.accessToken = null;
+      this.expiresAtMs = 0;
+    }
+    return this.renewSilently();
+  }
+
+  /** Silent renewal, deduplicated across concurrent callers. */
+  trySilentRefresh(): Promise<string | null> {
+    return this.renewSilently();
+  }
+
+  private renewSilently(): Promise<string | null> {
+    if (!this.renewal) {
+      this.renewal = this.requestSilentToken().finally(() => {
+        this.renewal = null;
+      });
+    }
+    return this.renewal;
+  }
+
+  private async requestSilentToken(): Promise<string | null> {
+    let token: string | null = null;
+    if (this.clientId && this.userEmailHint) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        token = await Promise.race([
+          this.requestToken({ prompt: '', hint: this.userEmailHint }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Silent token renewal timed out')), SILENT_RENEWAL_TIMEOUT_MS);
+          }),
+        ]);
+      } catch {
+        token = null;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (!token) this.reauthListener?.();
+    return token;
   }
 
   private requestToken(opts: { prompt: string; hint?: string }): Promise<string> {
@@ -155,6 +227,7 @@ export class GoogleAuthSession {
 
   signOut(): Promise<void> {
     const token = this.accessToken;
+    this.renewal = null;
     this.accessToken = null;
     this.expiresAtMs = 0;
     this.userEmailHint = undefined;
