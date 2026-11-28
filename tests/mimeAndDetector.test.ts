@@ -218,3 +218,56 @@ describe('decodeSnippetEntities', () => {
     expect(msg.snippet).toBe('Big news � inside');
   });
 });
+
+describe('extractEmailBody inline cid: images', () => {
+  const imagePart = (cid: string, data: string) => ({
+    mimeType: 'image/png',
+    headers: [{ name: 'Content-ID', value: `<${cid}>` }],
+    body: { data: toBase64Url(data) },
+  });
+  const dataUri = (data: string) => `data:image/png;base64,${btoa(data)}`;
+
+  it('does not let cid:img1 match inside cid:img10', async () => {
+    const html = `<img src="cid:img1"><img src='cid:img10'><div style="background:url(cid:img1)"></div><img src=cid:img10>`;
+    const msg: RawGmailMessage = {
+      id: 'm',
+      threadId: 't',
+      payload: {
+        mimeType: 'multipart/related',
+        parts: [
+          { mimeType: 'text/html', body: { data: toBase64Url(html) } },
+          imagePart('img1', 'AAA'),
+          imagePart('img10', 'BBB'),
+        ],
+      },
+    };
+
+    const body = await extractEmailBody(msg);
+
+    expect(body.html).toBe(
+      `<img src="${dataUri('AAA')}"><img src='${dataUri('BBB')}'>` +
+        `<div style="background:url(${dataUri('AAA')})"></div><img src=${dataUri('BBB')}>`,
+    );
+  });
+
+  it('handles Content-IDs with regex metacharacters and leaves unknown cids alone', async () => {
+    const html = `<img src="cid:logo.1+x@mail.example"><img src="cid:logo.1+x@mail.example.org"><img src="cid:missing">`;
+    const msg: RawGmailMessage = {
+      id: 'm2',
+      threadId: 't2',
+      payload: {
+        mimeType: 'multipart/related',
+        parts: [
+          { mimeType: 'text/html', body: { data: toBase64Url(html) } },
+          imagePart('logo.1+x@mail.example', 'CCC'),
+        ],
+      },
+    };
+
+    const body = await extractEmailBody(msg);
+
+    expect(body.html).toBe(
+      `<img src="${dataUri('CCC')}"><img src="cid:logo.1+x@mail.example.org"><img src="cid:missing">`,
+    );
+  });
+});
