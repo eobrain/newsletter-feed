@@ -2,7 +2,7 @@ import { GoogleAuthSession, resolveConfiguredClientId } from '../auth/googleAuth
 import { GmailRestTransport } from '../gmail/client';
 import { DemoMailTransport } from '../gmail/demoTransport';
 import { MailboxEngine, SyncProgress } from '../gmail/mailboxEngine';
-import { sanitizeEmailToSrcdoc } from '../sanitize/htmlSanitizer';
+import { SanitizedEmailDocument, sanitizeEmailToSrcdoc } from '../sanitize/htmlSanitizer';
 import {
   ActiveTab,
   EmailBody,
@@ -21,6 +21,71 @@ function escapeHtml(str: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+/** Scrollable containers whose position should survive a re-render of the same tab. */
+const SCROLL_PRESERVED_SELECTORS = ['.feed-list', '.subscriptions-pane'];
+
+function ancestorChain(el: Element, stop: ParentNode): Element[] | null {
+  const chain: Element[] = [];
+  let cur: Node | null = el;
+  while (cur && cur !== stop) {
+    if (!(cur instanceof Element)) return null;
+    chain.unshift(cur);
+    cur = cur.parentNode;
+  }
+  return cur === stop ? chain : null;
+}
+
+function syncAttributes(target: Element, source: Element): void {
+  for (const attr of Array.from(target.attributes)) {
+    if (!source.hasAttribute(attr.name)) target.removeAttribute(attr.name);
+  }
+  for (const attr of Array.from(source.attributes)) {
+    if (target.getAttribute(attr.name) !== attr.value) target.setAttribute(attr.name, attr.value);
+  }
+}
+
+/**
+ * Replace the contents of `oldRoot` with the contents of `newRoot`, except
+ * that `keepEl` (and the chain of ancestors leading to it) stays in the
+ * document rather than being swapped for its counterpart `newKeepEl`.
+ * Siblings at every level of that chain are replaced and the ancestors'
+ * attributes are updated, so the result matches `newRoot` apart from
+ * `keepEl` being the original node. `keepEl` itself is never moved, so an
+ * iframe does not reload.
+ *
+ * Returns false (changing nothing) when the two trees don't have the same
+ * shape along the chain, so the caller can fall back to a full replace.
+ */
+export function replaceChildrenKeeping(
+  oldRoot: ParentNode,
+  newRoot: ParentNode,
+  keepEl: Element,
+  newKeepEl: Element,
+): boolean {
+  const oldChain = ancestorChain(keepEl, oldRoot);
+  const newChain = ancestorChain(newKeepEl, newRoot);
+  if (!oldChain || !newChain || oldChain.length !== newChain.length) return false;
+  if (oldChain.some((el, i) => el.tagName !== newChain[i].tagName)) return false;
+
+  let oldParent: ParentNode = oldRoot;
+  let newParent: ParentNode = newRoot;
+  oldChain.forEach((oldEl, i) => {
+    const newEl = newChain[i];
+    const newKids = Array.from(newParent.childNodes);
+    const idx = newKids.indexOf(newEl);
+    for (const child of Array.from(oldParent.childNodes)) {
+      if (child !== oldEl) child.remove();
+    }
+    oldEl.before(...newKids.slice(0, idx));
+    oldEl.after(...newKids.slice(idx + 1));
+    // Leave the preserved element's own attributes alone (e.g. srcdoc)
+    if (i < oldChain.length - 1) syncAttributes(oldEl, newEl);
+    oldParent = oldEl;
+    newParent = newEl;
+  });
+  return true;
 }
 
 export function formatRelativeTime(timestampMs: number, nowMs = Date.now()): string {
@@ -74,6 +139,8 @@ export class NewsletterAppView {
   private toastMessage: string | null = null;
   private toastTimer: number | null = null;
   private blendSaveTimer: number | null = null;
+  private sanitizedCache: { key: string; doc: SanitizedEmailDocument } | null = null;
+  private lastRenderedTab: ActiveTab | null = null;
 
   constructor(private readonly root: HTMLElement) {
     this.auth = new GoogleAuthSession(resolveConfiguredClientId());
@@ -151,6 +218,7 @@ export class NewsletterAppView {
     this.pinnedJustReadId = null;
     this.mobileReadingOpen = false;
     this.currentBody = null;
+    this.sanitizedCache = null;
 
     await engine.loadInitial((progress) => {
       this.syncProgress = progress;
@@ -580,7 +648,7 @@ export class NewsletterAppView {
         ? ` (${this.syncProgress.loaded}/${this.syncProgress.total})`
         : '';
 
-    this.root.innerHTML = `
+    this.applyWorkspaceMarkup(`
       <header class="topbar">
         <div class="topbar-left">
           <div class="brand-compact">
@@ -636,9 +704,54 @@ export class NewsletterAppView {
 
       ${this.showSettingsModal ? this.renderSettingsModalMarkup() : ''}
       ${this.showShortcutsModal ? this.renderShortcutsModalMarkup() : ''}
-    `;
+    `);
 
     this.bindWorkspaceEvents();
+  }
+
+  /**
+   * Swap in freshly rendered workspace markup without disturbing what the
+   * reader is looking at:
+   *
+   * - If the email iframe would be re-created with the same content, keep the
+   *   existing live iframe instead. Re-assigning `srcdoc` (or detaching and
+   *   re-attaching the element) reloads the document, which resets the
+   *   reader's scroll position and re-fetches any allowed remote images.
+   * - Keep the scroll position of the scrollable list panes when the tab is
+   *   unchanged.
+   *
+   * Note: ancestors of a preserved iframe are reused, so event listeners must
+   * not be bound to `.workspace`, `.reader-pane`, or `.reader-body-wrap`
+   * (bindWorkspaceEvents runs on every render and would stack them).
+   */
+  private applyWorkspaceMarkup(html: string): void {
+    const savedScroll =
+      this.lastRenderedTab === this.activeTab
+        ? SCROLL_PRESERVED_SELECTORS.map((sel) => this.root.querySelector(sel)?.scrollTop ?? 0)
+        : null;
+    this.lastRenderedTab = this.activeTab;
+
+    const template = document.createElement('template');
+    template.innerHTML = html;
+
+    const oldFrame = this.root.querySelector<HTMLIFrameElement>('iframe.reader-iframe');
+    const newFrame = template.content.querySelector<HTMLIFrameElement>('iframe.reader-iframe');
+    const canKeepFrame =
+      oldFrame !== null &&
+      newFrame !== null &&
+      oldFrame.dataset.renderKey !== undefined &&
+      oldFrame.dataset.renderKey === newFrame.dataset.renderKey;
+
+    if (!(canKeepFrame && replaceChildrenKeeping(this.root, template.content, oldFrame, newFrame))) {
+      this.root.replaceChildren(template.content);
+    }
+
+    if (savedScroll) {
+      SCROLL_PRESERVED_SELECTORS.forEach((sel, i) => {
+        const el = this.root.querySelector(sel);
+        if (el && savedScroll[i]) el.scrollTop = savedScroll[i];
+      });
+    }
   }
 
   private renderListPaneMarkup(blend: number): string {
@@ -826,16 +939,25 @@ export class NewsletterAppView {
     if (this.loadingBodyForId === email.id && !this.currentBody) {
       iframeHtml = `<div class="reader-loading">Loading email content from Gmail…</div>`;
     } else if (this.currentBody && this.currentBody.messageId === email.id) {
-      const sanitized = sanitizeEmailToSrcdoc({
-        html: this.currentBody.html,
-        text: this.currentBody.text,
-        allowRemoteImages: allowImages,
-        darkMode: this.isDarkMode(),
-      });
+      const darkMode = this.isDarkMode();
+      // Everything that affects the srcdoc. While it is unchanged, the live
+      // iframe is kept in place across renders (see applyWorkspaceMarkup).
+      const renderKey = `${email.id}|${allowImages ? 1 : 0}|${darkMode ? 1 : 0}`;
+      let sanitized = this.sanitizedCache?.key === renderKey ? this.sanitizedCache.doc : null;
+      if (!sanitized) {
+        sanitized = sanitizeEmailToSrcdoc({
+          html: this.currentBody.html,
+          text: this.currentBody.text,
+          allowRemoteImages: allowImages,
+          darkMode,
+        });
+        this.sanitizedCache = { key: renderKey, doc: sanitized };
+      }
       blockedCount = sanitized.blockedRemoteImageCount;
       iframeHtml = `
         <iframe
           class="reader-iframe"
+          data-render-key="${escapeHtml(renderKey)}"
           sandbox="allow-popups allow-popups-to-escape-sandbox"
           referrerpolicy="no-referrer"
           title="${escapeHtml(email.subject)}"
