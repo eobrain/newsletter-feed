@@ -27,11 +27,43 @@ export class MailboxEngine {
   private readonly bodyCacheById = new Map<string, EmailBody>();
   private messages: EmailMessage[] = [];
   private ranking: RankingOutput | null = null;
+  private skippedMessageCount = 0;
 
   constructor(public readonly transport: MailTransport) {}
 
   getUserEmail(): string {
     return this.userEmail;
+  }
+
+  /** Messages whose metadata could not be fetched during the last load/refresh. */
+  getSkippedMessageCount(): number {
+    return this.skippedMessageCount;
+  }
+
+  /**
+   * Fetch metadata for `ids` concurrently, caching each one that succeeds.
+   * A single message failing (e.g. 404 because it was deleted between the
+   * list call and the get call) must not abort the whole load; it is counted
+   * in `skippedMessageCount` and, since it isn't cached, retried on the next
+   * refresh().
+   */
+  private async fetchMetadataBatch(ids: string[]): Promise<{ failed: number; firstError?: unknown }> {
+    const results = await Promise.allSettled(
+      ids.map(async (id) => {
+        const raw = await this.transport.getMessageMetadata(id);
+        this.rawMetadataById.set(id, raw);
+      }),
+    );
+    let failed = 0;
+    let firstError: unknown;
+    for (const r of results) {
+      if (r.status === 'rejected') {
+        if (failed === 0) firstError = r.reason;
+        failed++;
+      }
+    }
+    this.skippedMessageCount += failed;
+    return { failed, firstError };
   }
 
   getPrefs(): ReaderPrefs {
@@ -109,14 +141,14 @@ export class MailboxEngine {
     const firstBatch = stubs.slice(0, firstBatchSize);
     const remaining = stubs.slice(firstBatchSize);
 
+    this.skippedMessageCount = 0;
     let loaded = 0;
-    const fetchOne = async (id: string): Promise<void> => {
-      const raw = await this.transport.getMessageMetadata(id);
-      this.rawMetadataById.set(id, raw);
-      loaded++;
-    };
-
-    await Promise.all(firstBatch.map((s) => fetchOne(s.id)));
+    const firstResult = await this.fetchMetadataBatch(firstBatch.map((s) => s.id));
+    loaded += firstBatch.length;
+    // Nothing at all could be fetched (expired session, offline, ...): surface it
+    if (firstResult.failed === firstBatch.length) {
+      throw firstResult.firstError;
+    }
     this.rebuildMessagesAndRanking();
     onProgress?.({ loaded, total, phase: remaining.length === 0 ? 'ready' : 'fetching' });
 
@@ -124,7 +156,10 @@ export class MailboxEngine {
       const chunkSize = 48;
       for (let i = 0; i < remaining.length; i += chunkSize) {
         const chunk = remaining.slice(i, i + chunkSize);
-        await Promise.all(chunk.map((s) => fetchOne(s.id)));
+        // The feed is already showing, so a failed later chunk only leaves
+        // gaps; refresh() retries anything that isn't cached.
+        await this.fetchMetadataBatch(chunk.map((s) => s.id));
+        loaded += chunk.length;
         this.rebuildMessagesAndRanking();
         onProgress?.({
           loaded,
@@ -162,13 +197,14 @@ export class MailboxEngine {
     }
 
     const newIds = stubs.map((s) => s.id).filter((id) => !this.rawMetadataById.has(id));
+    this.skippedMessageCount = 0;
+    let allNewFailedError: unknown;
     if (newIds.length > 0) {
-      await Promise.all(
-        newIds.map(async (id) => {
-          const raw = await this.transport.getMessageMetadata(id);
-          this.rawMetadataById.set(id, raw);
-        }),
-      );
+      const result = await this.fetchMetadataBatch(newIds);
+      if (result.failed === newIds.length) {
+        // Still reconcile the cached messages below, then report the failure
+        allNewFailedError = result.firstError;
+      }
     }
 
     // Reconcile UNREAD, STARRED, INBOX system labels on already-cached messages
@@ -188,6 +224,9 @@ export class MailboxEngine {
     }
 
     this.rebuildMessagesAndRanking();
+    if (allNewFailedError !== undefined) {
+      throw allNewFailedError;
+    }
   }
 
   async getEmailBody(messageId: string): Promise<EmailBody> {
