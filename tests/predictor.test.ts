@@ -151,3 +151,49 @@ describe('Interestingness predictor and hybrid chronological ranker', () => {
     expect(out.readFeed.map((x) => x.email.id)).toEqual(['r1']);
   });
 });
+
+describe('predictor leaves each email out of its own prediction', () => {
+  const ctxFor = (fb: (key: string) => SubscriptionFeedback) => ({
+    nowMs: NOW,
+    blend: 55,
+    getSubscriptionFeedback: fb,
+    getSubscriptionRule: () => 'auto' as const,
+  });
+
+  const history = [
+    makeMsg({ id: 'h1', sourceId: 'list:a', hoursAgo: 60, isUnread: false, itemFeedback: 'up',
+      subject: 'Rust compiler internals explained', snippet: 'borrow checker deep dive' }),
+    makeMsg({ id: 'h2', sourceId: 'list:a', hoursAgo: 70, isUnread: false,
+      subject: 'Compiler optimization passes', snippet: 'register allocation basics' }),
+    makeMsg({ id: 'h3', sourceId: 'list:b', hoursAgo: 80, isUnread: false, itemFeedback: 'down',
+      subject: 'Celebrity gossip roundup', snippet: 'red carpet fashion recap' }),
+    makeMsg({ id: 'h4', sourceId: 'list:b', hoursAgo: 90, isUnread: false, itemFeedback: 'down',
+      subject: 'Fashion week gossip', snippet: 'designer handbag spotting' }),
+  ];
+
+  it('a rated email gets the same publication and topic scores as if it were unrated', () => {
+    const shared = { sourceId: 'list:a', hoursAgo: 5, subject: 'Compiler borrow checker quirks',
+      snippet: 'lifetimes variance subtyping puzzles' };
+    const rated = makeMsg({ id: 'x', ...shared, isUnread: false, itemFeedback: 'up' });
+    const unrated = makeMsg({ id: 'x', ...shared });
+
+    const withRating = rankEmailsAndSubscriptions([...history, rated], ctxFor(() => 'neutral')).rankedByMessageId.get('x')!;
+    const withoutRating = rankEmailsAndSubscriptions([...history, unrated], ctxFor(() => 'neutral')).rankedByMessageId.get('x')!;
+
+    expect(withRating.publicationScore).toBeCloseTo(withoutRating.publicationScore, 10);
+    expect(withRating.topicScore).toBeCloseTo(withoutRating.topicScore, 10);
+  });
+
+  it('an unrated email from a liked newsletter does not learn from its own words', () => {
+    const liked = encodeSourceKey('list:liked');
+    const shared = { hoursAgo: 4, subject: 'Quantum annealing hardware', snippet: 'qubit coherence benchmarks' };
+    const fromLiked = makeMsg({ id: 'y', sourceId: 'list:liked', ...shared });
+    const fromNeutral = makeMsg({ id: 'y', sourceId: 'list:neutral', ...shared });
+    const fb = (key: string): SubscriptionFeedback => (key === liked ? 'up' : 'neutral');
+
+    const a = rankEmailsAndSubscriptions([...history, fromLiked], ctxFor(fb)).rankedByMessageId.get('y')!;
+    const b = rankEmailsAndSubscriptions([...history, fromNeutral], ctxFor(fb)).rankedByMessageId.get('y')!;
+
+    expect(a.topicScore).toBeCloseTo(b.topicScore, 10);
+  });
+});
