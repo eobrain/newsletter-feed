@@ -154,6 +154,17 @@ export function parseUnsubscribeUrl(rawHeader: string | null): string | null {
   return null;
 }
 
+/**
+ * Matches `cid:<cid>` references to exactly this Content-ID. The lookahead
+ * requires the reference to end there (closing quote, whitespace, `)` in CSS
+ * `url()`, `>` or end of text), so `cid:img1` does not also match inside
+ * `cid:img10`.
+ */
+function buildCidReferenceRegex(cid: string): RegExp {
+  const escaped = cid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`cid:${escaped}(?=["'\\s)>]|$)`, 'gi');
+}
+
 interface InlineAsset {
   cid: string;
   mimeType: string;
@@ -223,8 +234,7 @@ export async function extractEmailBody(
   // Resolve inline `cid:` images referenced in the HTML body
   if (html && inlineAssets.length > 0) {
     for (const asset of inlineAssets) {
-      const escapedCid = asset.cid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const cidRegex = new RegExp(`cid:${escapedCid}`, 'gi');
+      const cidRegex = buildCidReferenceRegex(asset.cid);
       if (!cidRegex.test(html)) continue;
 
       let rawBase64Url = asset.data;
@@ -238,7 +248,7 @@ export async function extractEmailBody(
       if (rawBase64Url) {
         const b64 = base64UrlToStandardBase64(rawBase64Url);
         const dataUri = `data:${asset.mimeType};base64,${b64}`;
-        html = html.replace(new RegExp(`cid:${escapedCid}`, 'gi'), dataUri);
+        html = html.replace(buildCidReferenceRegex(asset.cid), () => dataUri);
       }
     }
   }
