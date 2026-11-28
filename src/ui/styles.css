@@ -388,6 +388,25 @@ button {
   color: var(--text-primary);
 }
 
+/* Session expired banner */
+.session-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.session-banner .btn-primary {
+  padding: 6px 12px;
+  font-size: 13px;
+}
+
 /* Toast / status bar */
 .toast-bar {
   position: fixed;
