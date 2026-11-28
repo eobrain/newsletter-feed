@@ -70,6 +70,33 @@ function stripCssRemoteUrls(cssText: string, onBlocked: () => void): string {
   });
 }
 
+/**
+ * Remove `@import` rules, repeating until none remain so that removing one
+ * occurrence cannot splice the surrounding text into a new one
+ * (e.g. `@im@import x;port url(...)`).
+ */
+function stripCssImports(cssText: string): string {
+  let prev: string;
+  let css = cssText;
+  do {
+    prev = css;
+    css = css.replace(/@import\b[^;]*;?/gi, '');
+  } while (css !== prev);
+  return css;
+}
+
+/**
+ * `<style>` content is raw text that the serializer emits unescaped, so any
+ * `</style` sequence (whether present after our edits or created by them)
+ * would close the element when the srcdoc is parsed again and let the rest of
+ * the CSS be read as live markup. Replace every `<` with the equivalent CSS
+ * escape `\3C `, which renders identically inside CSS strings and can never
+ * form a tag.
+ */
+function neutralizeStyleBreakout(cssText: string): string {
+  return cssText.replace(/</g, '\\3C ');
+}
+
 export interface SanitizedEmailDocument {
   srcdoc: string;
   blockedRemoteImageCount: number;
@@ -105,13 +132,13 @@ export function sanitizeEmailToSrcdoc(params: {
     // Sanitize <style> tags (prevent @import or remote background beacons when images blocked)
     for (const styleEl of Array.from(doc.querySelectorAll('style'))) {
       let css = styleEl.textContent || '';
-      css = css.replace(/@import\b[^;]*;?/gi, '');
+      css = stripCssImports(css);
       if (!allowRemoteImages) {
         css = stripCssRemoteUrls(css, () => {
           blockedRemoteImageCount++;
         });
       }
-      styleEl.textContent = css;
+      styleEl.textContent = neutralizeStyleBreakout(css);
     }
 
     // Walk every element in the document
