@@ -142,4 +142,40 @@ describe('MIME decoding and newsletter detection', () => {
     );
     expect(forcedIncluded.isNewsletter).toBe(true);
   });
+
+  it('splits LinkedIn Newsletters from newsletters-noreply@linkedin.com by author/publication', () => {
+    const li1 = buildEmailMessage(
+      {
+        id: 'li1',
+        threadId: 'tli1',
+        labelIds: ['INBOX', 'UNREAD'],
+        payload: {
+          headers: [
+            { name: 'From', value: '"Luiza Jarovsky" <newsletters-noreply@linkedin.com>' },
+            { name: 'Subject', value: 'AI Governance Weekly' },
+          ],
+        },
+      },
+      { itemUpLabelId: null, itemDownLabelId: null, getRuleForKey: () => 'auto' },
+    );
+    const li2 = buildEmailMessage(
+      {
+        id: 'li2',
+        threadId: 'tli2',
+        labelIds: ['INBOX', 'UNREAD'],
+        payload: {
+          headers: [
+            { name: 'From', value: '"OECD.AI Newsletter" <newsletters-noreply@linkedin.com>' },
+            { name: 'Subject', value: 'Monthly Policy Roundup' },
+          ],
+        },
+      },
+      { itemUpLabelId: null, itemDownLabelId: null, getRuleForKey: () => 'auto' },
+    );
+
+    expect(li1.isNewsletter).toBe(true);
+    expect(li2.isNewsletter).toBe(true);
+    expect(li1.sourceEncodedKey).not.toBe(li2.sourceEncodedKey);
+    expect(li1.sourceTitle).toBe('Luiza Jarovsky (LinkedIn)');
+  });
 });

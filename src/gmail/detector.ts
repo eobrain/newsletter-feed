@@ -17,7 +17,9 @@ const NEWSLETTER_PLATFORM_PATTERNS: RegExp[] = [
   /(^|\.)ck\.page$/i,
   /(^|\.)list-manage\.com$/i,
   /(^|\.)mailchimp\.com$/i,
+  /(^|\.)mailchimpapp\.com$/i,
   /(^|\.)constantcontact\.com$/i,
+  /(^|\.)ccsend\.com$/i,
   /(^|\.)medium\.com$/i,
   /(^|\.)alphaxiv\.org$/i,
   /(^|\.)dev\.to$/i,
@@ -78,6 +80,17 @@ export function resolveSourceIdentity(params: {
     }
   }
 
+  if (
+    senderEmail === 'newsletters-noreply@linkedin.com' &&
+    senderName &&
+    !senderName.includes('@')
+  ) {
+    return {
+      sourceId: `linkedin:${senderName.trim().toLowerCase()}`,
+      sourceTitle: `${senderName.trim()} (LinkedIn)`,
+    };
+  }
+
   // Prefer human-friendly sender name unless it's just a bare email or generic "noreply"
   const cleanSenderName =
     senderName && !senderName.includes('@') && !/^no-?reply$/i.test(senderName)
@@ -136,6 +149,13 @@ export function detectNewsletterFromHeaders(params: {
 
   if (senderEmail === 'googlealerts-noreply@google.com') {
     return { isAutoNewsletter: true, reasons: ['Google Alert'] };
+  }
+
+  if (
+    senderEmail === 'newsletters-noreply@linkedin.com' ||
+    senderEmail === 'editors-noreply@linkedin.com'
+  ) {
+    return { isAutoNewsletter: true, reasons: ['LinkedIn Newsletter'] };
   }
 
   const hasPlatform =
