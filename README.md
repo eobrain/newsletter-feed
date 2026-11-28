@@ -2,6 +2,8 @@
 
 Sift is a static web application for reading email newsletters directly from a Gmail account, ordering unread issues by a combination of recency and predicted interestingness. Because there is no backend server or database, any user can authorize their own Gmail account in the browser, and all state stays in Gmail.
 
+Live deployment: https://newsletter-feed.netlify.app/
+
 ## Running Locally
 
 If you have Node.js and `npm` installed, install the dependencies and start the development server:
@@ -26,8 +28,8 @@ Because this is a purely client-side application, it uses the Google Identity Se
 
 1. In the Google Cloud Console, enable the Gmail API for a project.
 2. On the Google Auth Platform configuration page, add the `https://www.googleapis.com/auth/gmail.modify` scope. While the app is in Testing mode on Google Cloud, add the Gmail addresses that will use it under Test Users.
-3. Create an OAuth 2.0 Client ID of type "Web application" and add your origin (for example `http://localhost:5173` or your production HTTPS origin) under Authorized JavaScript origins.
-4. Either set `VITE_GOOGLE_CLIENT_ID` in `.env.local` before running `npm run build`, pass `?client_id=YOUR_CLIENT_ID` in the URL, or paste the Client ID into the sign-in form.
+3. Create an OAuth 2.0 Client ID of type "Web application" and add your origin (`https://newsletter-feed.netlify.app` for Netlify, or `http://localhost:5173` for local development, with no trailing slash) under Authorized JavaScript origins.
+4. Either set `VITE_GOOGLE_CLIENT_ID` in Netlify's environment variables (or `.env.local` locally) before building, pass `?client_id=YOUR_CLIENT_ID` in the URL, or paste the Client ID into the sign-in form.
 
 ## How State Is Stored in Gmail
 
