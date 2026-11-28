@@ -95,3 +95,47 @@ describe('HTML sanitizer & non-deletion / Gmail-only-state safety guarantees', (
     }
   });
 });
+
+describe('HTML sanitizer <style> hardening', () => {
+  function reparse(srcdoc: string): Document {
+    return new DOMParser().parseFromString(srcdoc, 'text/html');
+  }
+
+  it('does not let @import removal splice a closing </style> tag into live markup', () => {
+    const html = `<html><body>
+      <style><@import x;/style><img src="https://tracker.example/p.gif"><a href="https://phish.example">Log in</a></style>
+      <p>Hello</p>
+    </body></html>`;
+    const { srcdoc } = sanitizeEmailToSrcdoc({ html, text: null, allowRemoteImages: false, darkMode: false });
+    const doc = reparse(srcdoc);
+
+    expect(doc.querySelectorAll('img')).toHaveLength(0);
+    expect(doc.querySelector('a[href="https://phish.example"]')).toBeNull();
+    expect(doc.querySelector('p')?.textContent).toBe('Hello');
+  });
+
+  it('neutralizes </style> sequences in head and body styles even with remote images allowed', () => {
+    const html = `<html><head><style>.a{content:"<@import y;/style><img src=https://t.example/h.gif>"}</style></head>
+      <body><style>.b{}<@import z;/style><img src="https://t.example/b.gif"></style></body></html>`;
+    const { srcdoc } = sanitizeEmailToSrcdoc({ html, text: null, allowRemoteImages: true, darkMode: false });
+    const doc = reparse(srcdoc);
+
+    expect(doc.querySelectorAll('img')).toHaveLength(0);
+    // Both style blocks survive as styles (plus the wrapper's own style)
+    expect(doc.querySelectorAll('style')).toHaveLength(3);
+  });
+
+  it('strips @import rules that are reassembled after removing a nested one', () => {
+    const html = `<style>@im@import url(https://a.example/x.css);port url(https://tracker.example/y.css);</style><p>x</p>`;
+    const { srcdoc } = sanitizeEmailToSrcdoc({ html, text: null, allowRemoteImages: true, darkMode: false });
+
+    expect(srcdoc).not.toMatch(/@import/i);
+  });
+
+  it('keeps ordinary CSS intact', () => {
+    const html = `<style>.hero { color: #123456; font-weight: bold; }</style><p class="hero">x</p>`;
+    const { srcdoc } = sanitizeEmailToSrcdoc({ html, text: null, allowRemoteImages: false, darkMode: false });
+
+    expect(srcdoc).toContain('.hero { color: #123456; font-weight: bold; }');
+  });
+});
