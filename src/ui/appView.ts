@@ -1348,6 +1348,67 @@ export class NewsletterAppView {
     `;
   }
 
+  /** Feed item clicks & quick inline actions, for every item under `scope`. */
+  private bindFeedItemEvents(scope: ParentNode): void {
+    for (const rateBtn of Array.from(scope.querySelectorAll<HTMLButtonElement>('[data-quick-rate]'))) {
+      rateBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const id = rateBtn.dataset.msgid!;
+        const kind = rateBtn.dataset.quickRate as 'up' | 'down';
+        void this.toggleItemFeedback(id, kind);
+      });
+    }
+
+    for (const starBtn of Array.from(scope.querySelectorAll<HTMLButtonElement>('[data-quick-star]'))) {
+      starBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        this.toggleStar(starBtn.dataset.msgid!);
+      });
+    }
+
+    for (const row of Array.from(scope.querySelectorAll<HTMLLIElement>('.feed-item'))) {
+      row.addEventListener('click', () => {
+        const id = row.dataset.msgid;
+        if (id) void this.openMessage(id);
+      });
+    }
+  }
+
+  /**
+   * Re-render just the items of `.feed-list` from the current ranking,
+   * leaving the rest of the workspace (including the blend slider being
+   * dragged) untouched. Falls back to a full render if there is no list.
+   */
+  private refreshFeedListOnly(): void {
+    const list = this.root.querySelector<HTMLUListElement>('.feed-list');
+    if (!list) {
+      this.render();
+      return;
+    }
+    const scrollTop = list.scrollTop;
+    list.innerHTML = this.getVisibleListItems()
+      .map((item) => this.renderFeedItemMarkup(item))
+      .join('');
+    list.scrollTop = scrollTop;
+    this.bindFeedItemEvents(list);
+  }
+
+  /**
+   * Save the blend to Gmail. The ranking is already showing it, so success
+   * needs no re-render (which would replace the slider and could cut off a
+   * new drag); a failure rolls back and re-renders with a toast.
+   */
+  private saveBlend(blend: number): void {
+    const engine = this.engine;
+    if (!engine) return;
+    engine.updatePrefs({ blend }).catch((err: unknown) => {
+      this.showToast(
+        `Could not save ranking preference to Gmail: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      this.render();
+    });
+  }
+
   private bindWorkspaceEvents(): void {
     const engine = this.engine!;
 
@@ -1393,20 +1454,26 @@ export class NewsletterAppView {
       }
     });
 
-    // Blend slider (live rerank + debounced Gmail label save)
+    // Blend slider: re-rank locally on every move, updating only the list so
+    // the slider itself is never replaced mid-drag; save to Gmail on release.
     const sliderEl = this.root.querySelector<HTMLInputElement>('#blend-slider');
     sliderEl?.addEventListener('input', () => {
       const val = Number.parseInt(sliderEl.value, 10);
       const caption = this.root.querySelector('#blend-caption');
       if (caption) caption.textContent = describeBlend(val);
+      engine.previewBlend(val);
+      this.refreshFeedListOnly();
+    });
+    sliderEl?.addEventListener('change', () => {
+      const val = Number.parseInt(sliderEl.value, 10);
+      // Debounced so holding an arrow key does not send one rename per step.
       if (this.blendSaveTimer !== null) {
         window.clearTimeout(this.blendSaveTimer);
       }
       this.blendSaveTimer = window.setTimeout(() => {
-        void this.runAction(() => engine.updatePrefs({ blend: val }), {
-          failure: 'Could not save ranking preference to Gmail',
-        });
-      }, 220);
+        this.blendSaveTimer = null;
+        this.saveBlend(val);
+      }, 300);
     });
 
     // Read tab subfilters
@@ -1417,29 +1484,7 @@ export class NewsletterAppView {
       });
     }
 
-    // Feed item clicks & quick inline actions
-    for (const rateBtn of Array.from(this.root.querySelectorAll<HTMLButtonElement>('[data-quick-rate]'))) {
-      rateBtn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        const id = rateBtn.dataset.msgid!;
-        const kind = rateBtn.dataset.quickRate as 'up' | 'down';
-        void this.toggleItemFeedback(id, kind);
-      });
-    }
-
-    for (const starBtn of Array.from(this.root.querySelectorAll<HTMLButtonElement>('[data-quick-star]'))) {
-      starBtn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        this.toggleStar(starBtn.dataset.msgid!);
-      });
-    }
-
-    for (const row of Array.from(this.root.querySelectorAll<HTMLLIElement>('.feed-item'))) {
-      row.addEventListener('click', () => {
-        const id = row.dataset.msgid;
-        if (id) void this.openMessage(id);
-      });
-    }
+    this.bindFeedItemEvents(this.root);
 
     // Reader pane controls
     this.root.querySelector('#btn-mobile-back')?.addEventListener('click', () => {

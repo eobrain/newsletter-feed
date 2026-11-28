@@ -28,6 +28,8 @@ export class MailboxEngine {
   private messages: EmailMessage[] = [];
   private ranking: RankingOutput | null = null;
   private skippedMessageCount = 0;
+  /** Blend being previewed or saved; overrides the stored value until saved. */
+  private blendOverride: number | null = null;
 
   constructor(public readonly transport: MailTransport) {}
 
@@ -66,8 +68,22 @@ export class MailboxEngine {
     return { failed, firstError };
   }
 
+  /**
+   * Stored prefs, with any blend that is being previewed or is still being
+   * saved to Gmail applied on top, so the UI and ranking show it at once.
+   */
   getPrefs(): ReaderPrefs {
-    return this.stateStore.getPrefs();
+    const stored = this.stateStore.getPrefs();
+    return this.blendOverride === null ? stored : { ...stored, blend: this.blendOverride };
+  }
+
+  /**
+   * Re-rank locally with `blend` without saving it (e.g. while the blend
+   * slider is being dragged). Pass `null` to drop the preview.
+   */
+  previewBlend(blend: number | null): void {
+    this.blendOverride = blend;
+    this.recomputeRanking();
   }
 
   getAllMessages(): EmailMessage[] {
@@ -105,7 +121,7 @@ export class MailboxEngine {
   }
 
   recomputeRanking(nowMs?: number): RankingOutput {
-    const prefs = this.stateStore.getPrefs();
+    const prefs = this.getPrefs();
     this.ranking = rankEmailsAndSubscriptions(this.messages, {
       nowMs,
       blend: prefs.blend,
@@ -356,9 +372,23 @@ export class MailboxEngine {
   }
 
   async updatePrefs(patch: Partial<ReaderPrefs>): Promise<ReaderPrefs> {
-    const prevPrefs = this.getPrefs();
-    const merged: ReaderPrefs = { ...prevPrefs, ...patch };
-    const saved = await this.stateStore.savePrefs(merged);
+    const prevPrefs = this.stateStore.getPrefs();
+    // Include a pending blend, so saving another pref does not write the old one back.
+    const merged: ReaderPrefs = { ...this.getPrefs(), ...patch };
+    const blend = patch.blend;
+    if (blend !== undefined) {
+      // Optimistic: re-rank now rather than after the Gmail round trip.
+      this.previewBlend(blend);
+    }
+    let saved: ReaderPrefs;
+    try {
+      saved = await this.stateStore.savePrefs(merged);
+    } catch (err) {
+      // Roll back, unless a newer blend has been previewed since.
+      if (blend !== undefined && this.blendOverride === blend) this.previewBlend(null);
+      throw err;
+    }
+    if (blend !== undefined && this.blendOverride === blend) this.blendOverride = null;
     if (saved.windowDays !== prevPrefs.windowDays) {
       await this.refresh();
     } else {
