@@ -514,15 +514,21 @@ export class NewsletterAppView {
               : ''
           }
 
-          <details class="auth-details" ${!presetClientId ? 'open' : ''}>
-            <summary>How to create a Google OAuth Client ID (one-time setup)</summary>
-            <ol>
-              <li>In <a href="https://console.cloud.google.com/apis/library/gmail.googleapis.com" target="_blank" rel="noopener noreferrer">Google Cloud Console</a>, enable the <strong>Gmail API</strong>.</li>
-              <li>Under <strong>Google Auth Platform → Audience / Scopes</strong>, add scope <code>https://www.googleapis.com/auth/gmail.modify</code> (and add your address under Test Users while in Testing mode).</li>
-              <li>Under <strong>Clients → Create Client</strong>, choose <strong>Web application</strong> and add Authorized JavaScript origin <code>${escapeHtml(origin)}</code>.</li>
-              <li>Paste the Client ID above, set <code>VITE_GOOGLE_CLIENT_ID</code> at build time, or bookmark <code>?client_id=YOUR_ID</code>.</li>
-            </ol>
-          </details>
+          ${
+            needsClientIdInput
+              ? `
+                <details class="auth-details" ${!presetClientId ? 'open' : ''}>
+                  <summary>How to create a Google OAuth Client ID (for self-hosting)</summary>
+                  <ol>
+                    <li>In <a href="https://console.cloud.google.com/apis/library/gmail.googleapis.com" target="_blank" rel="noopener noreferrer">Google Cloud Console</a>, enable the <strong>Gmail API</strong>.</li>
+                    <li>Under <strong>Google Auth Platform → Audience / Scopes</strong>, add scope <code>https://www.googleapis.com/auth/gmail.modify</code> (and add your address under Test Users while in Testing mode).</li>
+                    <li>Under <strong>Clients → Create Client</strong>, choose <strong>Web application</strong> and add Authorized JavaScript origin <code>${escapeHtml(origin)}</code>.</li>
+                    <li>Paste the Client ID above, set <code>VITE_GOOGLE_CLIENT_ID</code> at build time, or bookmark <code>?client_id=YOUR_ID</code>.</li>
+                  </ol>
+                </details>
+              `
+              : ''
+          }
         </section>
       </main>
     `;

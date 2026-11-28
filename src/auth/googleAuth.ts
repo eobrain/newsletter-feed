@@ -10,6 +10,9 @@
 
 export const GMAIL_MODIFY_SCOPE = 'https://www.googleapis.com/auth/gmail.modify';
 
+export const DEFAULT_GOOGLE_CLIENT_ID =
+  '1040938254276-065lhj3tlkl34gblvvour5d3arcvqv77.apps.googleusercontent.com';
+
 interface GisTokenResponse {
   access_token?: string;
   expires_in?: number;
@@ -49,7 +52,7 @@ export function resolveConfiguredClientId(): string {
   const envId = (import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined)?.trim();
   if (envId) return envId;
 
-  return '';
+  return DEFAULT_GOOGLE_CLIENT_ID;
 }
 
 export class GoogleAuthSession {
