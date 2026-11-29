@@ -114,6 +114,16 @@ function describeBlend(blend: number): string {
   return `Balanced (${blend}%)`;
 }
 
+export type NavigationStage = 'initial' | 'feed' | 'article';
+
+export interface SiftHistoryState {
+  siftStage: NavigationStage;
+  messageId?: string;
+}
+
+/** Tracks the currently mounted view so detached test instances ignore global window events. */
+let activeMountedView: NewsletterAppView | null = null;
+
 export class NewsletterAppView {
   private readonly auth: GoogleAuthSession;
   private engine: MailboxEngine | null = null;
@@ -128,7 +138,12 @@ export class NewsletterAppView {
    * while reading on desktop, then removes it into Read as soon as selection moves.
    */
   private pinnedJustReadId: string | null = null;
-  private mobileReadingOpen = false;
+  /**
+   * Number of history entries pushed above `Initial` (`0` = Initial, `1` = Feed, `2` = Article).
+   */
+  private pushedHistoryDepth: 0 | 1 | 2 = 0;
+  /** Count of in-flight `history.go(-n)` calls initiated by in-app controls. */
+  private pendingProgrammaticPops = 0;
 
   private currentBody: EmailBody | null = null;
   private loadingBodyForId: string | null = null;
@@ -157,9 +172,14 @@ export class NewsletterAppView {
       this.render();
     });
     this.installKeyboardShortcuts();
+    this.installHistoryNavigation();
   }
 
   mount(): void {
+    activeMountedView = this;
+    this.pushedHistoryDepth = 0;
+    this.pendingProgrammaticPops = 0;
+    window.history.replaceState({ siftStage: 'initial' } satisfies SiftHistoryState, '');
     this.render();
   }
 
@@ -224,6 +244,101 @@ export class NewsletterAppView {
     return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
   }
 
+  private isNarrowViewport(): boolean {
+    if (typeof window.matchMedia === 'function') {
+      const mql = window.matchMedia('(max-width: 820px)');
+      if (mql.matches) return true;
+    }
+    return window.innerWidth > 0 && window.innerWidth <= 820;
+  }
+
+  private enterFeedState(shouldRender = true): void {
+    this.selectedMessageId = null;
+    this.pinnedJustReadId = null;
+    this.currentBody = null;
+    this.loadingBodyForId = null;
+    this.showSettingsModal = false;
+    this.showShortcutsModal = false;
+    if (shouldRender) {
+      this.render();
+    }
+  }
+
+  private exitArticleToFeed(shouldRender = true): void {
+    this.enterFeedState(shouldRender);
+    if (this.pushedHistoryDepth === 2) {
+      this.pushedHistoryDepth = 1;
+      this.pendingProgrammaticPops++;
+      window.history.go(-1);
+    }
+  }
+
+  private enterInitialState(shouldRender = true): void {
+    if (this.blendSaveTimer !== null) {
+      window.clearTimeout(this.blendSaveTimer);
+      this.blendSaveTimer = null;
+    }
+    this.engine = null;
+    this.syncProgress = null;
+    this.isRefreshing = false;
+    this.sessionExpired = false;
+    this.isReauthenticating = false;
+    this.selectedMessageId = null;
+    this.pinnedJustReadId = null;
+    this.currentBody = null;
+    this.loadingBodyForId = null;
+    this.sanitizedCache = null;
+    this.lastRenderedTab = null;
+    this.showSettingsModal = false;
+    this.showShortcutsModal = false;
+    this.allowImagesForIds.clear();
+    if (shouldRender) {
+      this.render();
+    }
+  }
+
+  private installHistoryNavigation(): void {
+    window.addEventListener('popstate', (ev: PopStateEvent) => {
+      if (activeMountedView !== this) return;
+      if (this.pendingProgrammaticPops > 0) {
+        this.pendingProgrammaticPops--;
+        return;
+      }
+
+      const state = ev.state as Partial<SiftHistoryState> | null;
+      const stage = state?.siftStage;
+
+      if (stage === 'article' && this.engine && state?.messageId) {
+        if (this.engine.getMessageById(state.messageId)) {
+          this.pushedHistoryDepth = 2;
+          void this.openMessage(state.messageId, { fromHistory: true });
+          return;
+        }
+        this.pushedHistoryDepth = 1;
+        window.history.replaceState({ siftStage: 'feed' } satisfies SiftHistoryState, '');
+        this.enterFeedState(true);
+        return;
+      }
+
+      if (stage === 'feed' && this.engine) {
+        this.pushedHistoryDepth = 1;
+        this.enterFeedState(true);
+        return;
+      }
+
+      if ((stage === 'feed' || stage === 'article') && !this.engine) {
+        this.pushedHistoryDepth = 0;
+        window.history.replaceState({ siftStage: 'initial' } satisfies SiftHistoryState, '');
+        this.enterInitialState(true);
+        return;
+      }
+
+      this.pushedHistoryDepth = 0;
+      this.auth.clearLocalSession();
+      this.enterInitialState(true);
+    });
+  }
+
   private async connectWithGoogle(clientIdInput?: string): Promise<void> {
     this.authError = null;
     if (clientIdInput !== undefined) {
@@ -262,18 +377,33 @@ export class NewsletterAppView {
     this.activeTab = 'feed';
     this.selectedMessageId = null;
     this.pinnedJustReadId = null;
-    this.mobileReadingOpen = false;
     this.currentBody = null;
+    this.loadingBodyForId = null;
     this.sanitizedCache = null;
+    this.lastRenderedTab = null;
 
     await engine.loadInitial((progress) => {
+      if (this.engine !== engine) return;
       this.syncProgress = progress;
       if (engine.getUserEmail()) {
         this.auth.setUserEmailHint(engine.getUserEmail());
       }
       this.render();
     });
+    if (this.engine !== engine) return;
+
     this.syncProgress = null;
+    if (this.pushedHistoryDepth === 0) {
+      window.history.pushState({ siftStage: 'feed' } satisfies SiftHistoryState, '');
+      this.pushedHistoryDepth = 1;
+    } else if (this.pushedHistoryDepth === 2) {
+      this.pushedHistoryDepth = 1;
+      this.pendingProgrammaticPops++;
+      window.history.go(-1);
+    } else {
+      window.history.replaceState({ siftStage: 'feed' } satisfies SiftHistoryState, '');
+    }
+
     this.render();
     const skipped = engine.getSkippedMessageCount();
     if (skipped > 0) {
@@ -284,14 +414,16 @@ export class NewsletterAppView {
   private async handleSignOut(): Promise<void> {
     if (this.engine && !this.engine.transport.isDemo) {
       await this.auth.signOut();
+    } else {
+      this.auth.clearLocalSession();
     }
-    this.engine = null;
-    this.sessionExpired = false;
-    this.selectedMessageId = null;
-    this.pinnedJustReadId = null;
-    this.currentBody = null;
-    this.allowImagesForIds.clear();
-    this.render();
+    const stepsBack = this.pushedHistoryDepth;
+    this.pushedHistoryDepth = 0;
+    this.enterInitialState(true);
+    if (stepsBack > 0) {
+      this.pendingProgrammaticPops++;
+      window.history.go(-stepsBack);
+    }
   }
 
   /**
@@ -392,14 +524,22 @@ export class NewsletterAppView {
     );
   }
 
-  private async openMessage(messageId: string): Promise<void> {
+  private async openMessage(messageId: string, opts?: { fromHistory?: boolean }): Promise<void> {
     if (!this.engine) return;
     const msg = this.engine.getMessageById(messageId);
     if (!msg) return;
 
+    if (!opts?.fromHistory) {
+      if (this.pushedHistoryDepth < 2) {
+        window.history.pushState({ siftStage: 'article', messageId } satisfies SiftHistoryState, '');
+        this.pushedHistoryDepth = 2;
+      } else {
+        window.history.replaceState({ siftStage: 'article', messageId } satisfies SiftHistoryState, '');
+      }
+    }
+
     const wasUnread = msg.isUnread;
     this.selectedMessageId = messageId;
-    this.mobileReadingOpen = true;
 
     if (this.activeTab === 'feed') {
       this.pinnedJustReadId = messageId;
@@ -525,7 +665,7 @@ export class NewsletterAppView {
 
   private installKeyboardShortcuts(): void {
     window.addEventListener('keydown', (ev) => {
-      if (!this.engine) return;
+      if (activeMountedView !== this || !this.engine) return;
       // Leave browser/OS shortcuts (Ctrl+S, Cmd+E, Alt+[ ...) alone. AltGr is
       // reported as Ctrl+Alt on some platforms and is how many layouts type
       // `[` and `]`, so it still counts as a plain key.
@@ -559,10 +699,8 @@ export class NewsletterAppView {
           this.render();
           return;
         }
-        if (this.mobileReadingOpen) {
-          this.mobileReadingOpen = false;
-          this.pinnedJustReadId = null;
-          this.render();
+        if (this.selectedMessageId) {
+          this.exitArticleToFeed(true);
         }
         return;
       }
@@ -809,7 +947,7 @@ export class NewsletterAppView {
           : ''
       }
 
-      <div class="workspace ${this.mobileReadingOpen && this.selectedMessageId ? 'mobile-reading' : ''}">
+      <div class="workspace ${this.selectedMessageId && this.activeTab !== 'subscriptions' ? 'mobile-reading' : ''}">
         ${
           this.activeTab === 'subscriptions'
             ? this.renderSubscriptionsMarkup(ranking.subscriptions)
@@ -1477,8 +1615,11 @@ export class NewsletterAppView {
         if (nextTab !== this.activeTab) {
           this.activeTab = nextTab;
           this.pinnedJustReadId = null;
-          this.mobileReadingOpen = false;
-          this.render();
+          if (this.selectedMessageId && (nextTab === 'subscriptions' || this.isNarrowViewport())) {
+            this.exitArticleToFeed(true);
+          } else {
+            this.render();
+          }
         }
       });
     }
@@ -1549,9 +1690,7 @@ export class NewsletterAppView {
 
     // Reader pane controls
     this.root.querySelector('#btn-mobile-back')?.addEventListener('click', () => {
-      this.mobileReadingOpen = false;
-      this.pinnedJustReadId = null;
-      this.render();
+      this.exitArticleToFeed(true);
     });
 
     if (this.selectedMessageId) {
@@ -1595,9 +1734,7 @@ export class NewsletterAppView {
             failure: `Could not exclude "${msg.sourceTitle}"`,
             success: `Excluded "${msg.sourceTitle}" from newsletter feed`,
             onSuccess: () => {
-              this.selectedMessageId = null;
-              this.pinnedJustReadId = null;
-              this.mobileReadingOpen = false;
+              this.exitArticleToFeed(false);
             },
           });
         });
