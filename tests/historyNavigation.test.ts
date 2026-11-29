@@ -5,11 +5,12 @@ function flush(ms = 30): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function mountApp(): HTMLElement {
+function mountApp(): { root: HTMLElement; view: NewsletterAppView } {
   const root = document.createElement('div');
   document.body.appendChild(root);
-  new NewsletterAppView(root).mount();
-  return root;
+  const view = new NewsletterAppView(root);
+  view.mount();
+  return { root, view };
 }
 
 const isInitialScreen = (root: HTMLElement) =>
@@ -42,7 +43,7 @@ afterEach(() => {
 
 describe('Browser Back/Forward navigation (Initial <-> Feed <-> Article)', () => {
   it('follows Initial -> Feed -> Article -> Back -> Feed -> Back -> Initial', async () => {
-    const root = mountApp();
+    const { root } = mountApp();
     expect(isInitialScreen(root)).toBe(true);
 
     // Initial --authorize--> Feed
@@ -77,7 +78,7 @@ describe('Browser Back/Forward navigation (Initial <-> Feed <-> Article)', () =>
   });
 
   it('moves directly from Feed to Initial on browser Back when no article was opened', async () => {
-    const root = mountApp();
+    const { root } = mountApp();
     root.querySelector<HTMLButtonElement>('#btn-demo-mode')!.click();
     await flush();
     expect(isFeedScreen(root)).toBe(true);
@@ -88,7 +89,7 @@ describe('Browser Back/Forward navigation (Initial <-> Feed <-> Article)', () =>
   });
 
   it('replaces rather than stacks history entries when switching between articles', async () => {
-    const root = mountApp();
+    const { root } = mountApp();
     root.querySelector<HTMLButtonElement>('#btn-demo-mode')!.click();
     await flush();
 
@@ -113,7 +114,7 @@ describe('Browser Back/Forward navigation (Initial <-> Feed <-> Article)', () =>
   });
 
   it('keeps browser history aligned after clicking "← Back to list" or pressing Escape', async () => {
-    const root = mountApp();
+    const { root } = mountApp();
     root.querySelector<HTMLButtonElement>('#btn-demo-mode')!.click();
     await flush();
 
@@ -142,7 +143,7 @@ describe('Browser Back/Forward navigation (Initial <-> Feed <-> Article)', () =>
   });
 
   it('supports browser Forward from Feed back to Article while session is active, but stays on Initial once exited', async () => {
-    const root = mountApp();
+    const { root } = mountApp();
     root.querySelector<HTMLButtonElement>('#btn-demo-mode')!.click();
     await flush();
 
@@ -199,7 +200,7 @@ describe('Browser Back/Forward navigation (Initial <-> Feed <-> Article)', () =>
       }),
     );
 
-    const root = mountApp();
+    const { root } = mountApp();
     root.querySelector<HTMLButtonElement>('#btn-google-signin')!.click();
     await flush();
     expect(isFeedScreen(root)).toBe(true);
@@ -210,5 +211,141 @@ describe('Browser Back/Forward navigation (Initial <-> Feed <-> Article)', () =>
     expect(revoke).not.toHaveBeenCalled();
 
     delete window.google;
+  });
+
+  it('keeps history aligned when an article is opened while loadInitial is still streaming later chunks', async () => {
+    let releaseTailChunk!: () => void;
+    const tailGate = new Promise<void>((resolve) => {
+      releaseTailChunk = resolve;
+    });
+
+    // Generate 45 messages (> firstBatchSize of 36) so loadInitial renders the
+    // first batch and awaits the remaining 9 messages in chunk 2.
+    const stubs = Array.from({ length: 45 }, (_, idx) => ({
+      id: `m-${idx + 1}`,
+      threadId: `t-${idx + 1}`,
+    }));
+
+    window.google = {
+      accounts: {
+        oauth2: {
+          initTokenClient: (cfg) => ({
+            requestAccessToken: () => cfg.callback({ access_token: 'tok-stream', expires_in: 3600 }),
+          }),
+          revoke: (_tok, done) => done?.(),
+        },
+      },
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: RequestInfo | URL) => {
+        const path = String(url);
+        if (path.endsWith('/profile')) {
+          return new Response(JSON.stringify({ emailAddress: 'reader@example.com' }), { status: 200 });
+        }
+        if (path.includes('/labels')) {
+          return new Response(JSON.stringify({ labels: [] }), { status: 200 });
+        }
+        const metaMatch = /\/messages\/(m-\d+)\?/.exec(path);
+        if (metaMatch) {
+          const msgId = metaMatch[1];
+          const num = Number.parseInt(msgId.slice(2), 10);
+          if (num > 36) {
+            await tailGate;
+          }
+          if (path.includes('format=full')) {
+            return new Response(
+              JSON.stringify({
+                id: msgId,
+                threadId: `t-${num}`,
+                labelIds: ['INBOX'],
+                payload: { mimeType: 'text/plain', body: { data: btoa(`Body ${num}`) } },
+              }),
+              { status: 200 },
+            );
+          }
+          if (path.endsWith('/modify')) {
+            return new Response(JSON.stringify({ labelIds: ['INBOX'] }), { status: 200 });
+          }
+          return new Response(
+            JSON.stringify({
+              id: msgId,
+              threadId: `t-${num}`,
+              labelIds: ['INBOX', 'UNREAD'],
+              snippet: `Snippet ${num}`,
+              internalDate: String(1_760_000_000_000 - num * 60_000),
+              payload: {
+                headers: [
+                  { name: 'From', value: '404 Media <newsletter@404media.co>' },
+                  { name: 'Subject', value: `Issue #${num}` },
+                  { name: 'List-Unsubscribe', value: '<https://404media.co/unsub>' },
+                ],
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (path.endsWith('/modify')) {
+          return new Response(JSON.stringify({ labelIds: ['INBOX'] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ messages: stubs }), { status: 200 });
+      }),
+    );
+
+    const { root } = mountApp();
+    root.querySelector<HTMLButtonElement>('#btn-google-signin')!.click();
+
+    // Wait for first batch of 36 to render while tail chunk (37..45) is still held
+    await vi.waitFor(() => expect(root.querySelectorAll('.feed-item').length).toBe(36));
+    expect(isFeedScreen(root)).toBe(true);
+
+    // Click an article MID-LOAD before loadInitial finishes
+    root.querySelector<HTMLLIElement>('.feed-item')!.click();
+    await flush();
+    expect(isArticleScreen(root)).toBe(true);
+
+    // Now let the remaining chunk finish loading
+    releaseTailChunk();
+    await vi.waitFor(() => expect(root.querySelector('#btn-refresh')?.textContent).not.toContain('/45)'));
+    expect(isArticleScreen(root)).toBe(true);
+
+    // First Back moves Article -> Feed
+    window.history.back();
+    await flush();
+    expect(isFeedScreen(root)).toBe(true);
+
+    // Second Back moves Feed -> Initial
+    window.history.back();
+    await flush();
+    expect(isInitialScreen(root)).toBe(true);
+
+    delete window.google;
+  });
+
+  it('switches out of Sources tab when navigating Forward into an Article and detaches listeners on destroy()', async () => {
+    const { root, view } = mountApp();
+    root.querySelector<HTMLButtonElement>('#btn-demo-mode')!.click();
+    await flush();
+
+    root.querySelector<HTMLLIElement>('.feed-item')!.click();
+    await flush();
+    expect(isArticleScreen(root)).toBe(true);
+
+    // Back to Feed, then switch to Sources tab, then Forward into Article
+    window.history.back();
+    await flush();
+    root.querySelector<HTMLButtonElement>('[data-tab="subscriptions"]')!.click();
+    await flush();
+    expect(root.querySelector('.subscriptions-pane')).not.toBeNull();
+
+    window.history.forward();
+    await flush();
+    expect(isArticleScreen(root)).toBe(true);
+
+    // destroy() removes window listeners cleanly
+    view.destroy();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '?' }));
+    expect(root.querySelector('#shortcuts-title')).toBeNull();
   });
 });

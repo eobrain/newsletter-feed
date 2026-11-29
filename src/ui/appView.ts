@@ -121,9 +121,6 @@ export interface SiftHistoryState {
   messageId?: string;
 }
 
-/** Tracks the currently mounted view so detached test instances ignore global window events. */
-let activeMountedView: NewsletterAppView | null = null;
-
 export class NewsletterAppView {
   private readonly auth: GoogleAuthSession;
   private engine: MailboxEngine | null = null;
@@ -163,6 +160,7 @@ export class NewsletterAppView {
   private blendSaveTimer: number | null = null;
   private sanitizedCache: { key: string; doc: SanitizedEmailDocument } | null = null;
   private lastRenderedTab: ActiveTab | null = null;
+  private wasConnectedOnMount = false;
 
   constructor(private readonly root: HTMLElement) {
     this.auth = new GoogleAuthSession(resolveConfiguredClientId());
@@ -171,16 +169,30 @@ export class NewsletterAppView {
       this.sessionExpired = true;
       this.render();
     });
-    this.installKeyboardShortcuts();
-    this.installHistoryNavigation();
   }
 
   mount(): void {
-    activeMountedView = this;
+    this.wasConnectedOnMount = this.root.isConnected;
     this.pushedHistoryDepth = 0;
     this.pendingProgrammaticPops = 0;
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('popstate', this.onPopState);
     window.history.replaceState({ siftStage: 'initial' } satisfies SiftHistoryState, '');
     this.render();
+  }
+
+  destroy(): void {
+    window.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener('popstate', this.onPopState);
+    this.auth.onReauthRequired(null);
+    if (this.toastTimer !== null) {
+      window.clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+    if (this.blendSaveTimer !== null) {
+      window.clearTimeout(this.blendSaveTimer);
+      this.blendSaveTimer = null;
+    }
   }
 
   /**
@@ -297,47 +309,51 @@ export class NewsletterAppView {
     }
   }
 
-  private installHistoryNavigation(): void {
-    window.addEventListener('popstate', (ev: PopStateEvent) => {
-      if (activeMountedView !== this) return;
-      if (this.pendingProgrammaticPops > 0) {
-        this.pendingProgrammaticPops--;
-        return;
-      }
+  private readonly onPopState = (ev: PopStateEvent): void => {
+    if (this.wasConnectedOnMount && !this.root.isConnected) {
+      this.destroy();
+      return;
+    }
+    if (this.pendingProgrammaticPops > 0) {
+      this.pendingProgrammaticPops--;
+      return;
+    }
 
-      const state = ev.state as Partial<SiftHistoryState> | null;
-      const stage = state?.siftStage;
+    const state = ev.state as Partial<SiftHistoryState> | null;
+    const stage = state?.siftStage;
 
-      if (stage === 'article' && this.engine && state?.messageId) {
-        if (this.engine.getMessageById(state.messageId)) {
-          this.pushedHistoryDepth = 2;
-          void this.openMessage(state.messageId, { fromHistory: true });
-          return;
+    if (stage === 'article' && this.engine && state?.messageId) {
+      if (this.engine.getMessageById(state.messageId)) {
+        if (this.activeTab === 'subscriptions') {
+          this.activeTab = 'feed';
         }
-        this.pushedHistoryDepth = 1;
-        window.history.replaceState({ siftStage: 'feed' } satisfies SiftHistoryState, '');
-        this.enterFeedState(true);
+        this.pushedHistoryDepth = 2;
+        void this.openMessage(state.messageId, { fromHistory: true });
         return;
       }
+      this.pushedHistoryDepth = 1;
+      window.history.replaceState({ siftStage: 'feed' } satisfies SiftHistoryState, '');
+      this.enterFeedState(true);
+      return;
+    }
 
-      if (stage === 'feed' && this.engine) {
-        this.pushedHistoryDepth = 1;
-        this.enterFeedState(true);
-        return;
-      }
+    if (stage === 'feed' && this.engine) {
+      this.pushedHistoryDepth = 1;
+      this.enterFeedState(true);
+      return;
+    }
 
-      if ((stage === 'feed' || stage === 'article') && !this.engine) {
-        this.pushedHistoryDepth = 0;
-        window.history.replaceState({ siftStage: 'initial' } satisfies SiftHistoryState, '');
-        this.enterInitialState(true);
-        return;
-      }
-
+    if ((stage === 'feed' || stage === 'article') && !this.engine) {
       this.pushedHistoryDepth = 0;
-      this.auth.clearLocalSession();
+      window.history.replaceState({ siftStage: 'initial' } satisfies SiftHistoryState, '');
       this.enterInitialState(true);
-    });
-  }
+      return;
+    }
+
+    this.pushedHistoryDepth = 0;
+    this.auth.clearLocalSession();
+    this.enterInitialState(true);
+  };
 
   private async connectWithGoogle(clientIdInput?: string): Promise<void> {
     this.authError = null;
@@ -382,17 +398,9 @@ export class NewsletterAppView {
     this.sanitizedCache = null;
     this.lastRenderedTab = null;
 
-    await engine.loadInitial((progress) => {
-      if (this.engine !== engine) return;
-      this.syncProgress = progress;
-      if (engine.getUserEmail()) {
-        this.auth.setUserEmailHint(engine.getUserEmail());
-      }
-      this.render();
-    });
-    if (this.engine !== engine) return;
-
-    this.syncProgress = null;
+    // Push Feed onto browser history before loadInitial streams its first batch,
+    // so clicking an article while later chunks are still loading pushes Article
+    // cleanly on top of Feed (depth 1 -> 2) rather than on top of Initial.
     if (this.pushedHistoryDepth === 0) {
       window.history.pushState({ siftStage: 'feed' } satisfies SiftHistoryState, '');
       this.pushedHistoryDepth = 1;
@@ -404,6 +412,29 @@ export class NewsletterAppView {
       window.history.replaceState({ siftStage: 'feed' } satisfies SiftHistoryState, '');
     }
 
+    try {
+      await engine.loadInitial((progress) => {
+        if (this.engine !== engine) return;
+        this.syncProgress = progress;
+        if (engine.getUserEmail()) {
+          this.auth.setUserEmailHint(engine.getUserEmail());
+        }
+        this.render();
+      });
+    } catch (err) {
+      if (this.engine === engine) {
+        const stepsBack = this.pushedHistoryDepth;
+        this.pushedHistoryDepth = 0;
+        if (stepsBack > 0) {
+          this.pendingProgrammaticPops++;
+          window.history.go(-stepsBack);
+        }
+      }
+      throw err;
+    }
+    if (this.engine !== engine) return;
+
+    this.syncProgress = null;
     this.render();
     const skipped = engine.getSkippedMessageCount();
     if (skipped > 0) {
@@ -663,83 +694,85 @@ export class NewsletterAppView {
     }
   }
 
-  private installKeyboardShortcuts(): void {
-    window.addEventListener('keydown', (ev) => {
-      if (activeMountedView !== this || !this.engine) return;
-      // Leave browser/OS shortcuts (Ctrl+S, Cmd+E, Alt+[ ...) alone. AltGr is
-      // reported as Ctrl+Alt on some platforms and is how many layouts type
-      // `[` and `]`, so it still counts as a plain key.
-      const altGr = ev.getModifierState?.('AltGraph') ?? false;
-      if (ev.metaKey || ((ev.ctrlKey || ev.altKey) && !altGr)) return;
-      const target = ev.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
-        if (ev.key === 'Escape') {
-          target.blur();
-        }
-        return;
+  private readonly onKeyDown = (ev: KeyboardEvent): void => {
+    if (this.wasConnectedOnMount && !this.root.isConnected) {
+      this.destroy();
+      return;
+    }
+    if (!this.engine) return;
+    // Leave browser/OS shortcuts (Ctrl+S, Cmd+E, Alt+[ ...) alone. AltGr is
+    // reported as Ctrl+Alt on some platforms and is how many layouts type
+    // `[` and `]`, so it still counts as a plain key.
+    const altGr = ev.getModifierState?.('AltGraph') ?? false;
+    if (ev.metaKey || ((ev.ctrlKey || ev.altKey) && !altGr)) return;
+    const target = ev.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable)
+    ) {
+      if (ev.key === 'Escape') {
+        target.blur();
       }
+      return;
+    }
 
-      if (ev.key === '?') {
-        ev.preventDefault();
-        this.showShortcutsModal = !this.showShortcutsModal;
+    if (ev.key === '?') {
+      ev.preventDefault();
+      this.showShortcutsModal = !this.showShortcutsModal;
+      this.render();
+      return;
+    }
+
+    if (ev.key === 'Escape') {
+      if (this.showSettingsModal || this.showShortcutsModal) {
+        this.showSettingsModal = false;
+        this.showShortcutsModal = false;
         this.render();
         return;
       }
-
-      if (ev.key === 'Escape') {
-        if (this.showSettingsModal || this.showShortcutsModal) {
-          this.showSettingsModal = false;
-          this.showShortcutsModal = false;
-          this.render();
-          return;
-        }
-        if (this.selectedMessageId) {
-          this.exitArticleToFeed(true);
-        }
-        return;
+      if (this.selectedMessageId) {
+        this.exitArticleToFeed(true);
       }
+      return;
+    }
 
-      if (this.showSettingsModal || this.showShortcutsModal) return;
+    if (this.showSettingsModal || this.showShortcutsModal) return;
 
-      if (ev.key === 'j') {
-        ev.preventDefault();
-        this.stepSelection(1);
-      } else if (ev.key === 'k') {
-        ev.preventDefault();
-        this.stepSelection(-1);
-      } else if (ev.key === 'r') {
-        ev.preventDefault();
-        void this.handleRefresh();
-      } else if (this.selectedMessageId) {
-        const id = this.selectedMessageId;
-        const msg = this.engine.getMessageById(id);
-        if (!msg) return;
+    if (ev.key === 'j') {
+      ev.preventDefault();
+      this.stepSelection(1);
+    } else if (ev.key === 'k') {
+      ev.preventDefault();
+      this.stepSelection(-1);
+    } else if (ev.key === 'r') {
+      ev.preventDefault();
+      void this.handleRefresh();
+    } else if (this.selectedMessageId) {
+      const id = this.selectedMessageId;
+      const msg = this.engine.getMessageById(id);
+      if (!msg) return;
 
-        if (ev.key === 'u') {
-          ev.preventDefault();
-          this.toggleUnread(id, msg.isUnread, 'Marked unread in Gmail');
-        } else if (ev.key === 'e') {
-          ev.preventDefault();
-          this.toggleArchive(id, msg.isInInbox);
-        } else if (ev.key === 's') {
-          ev.preventDefault();
-          this.toggleStar(id);
-        } else if (ev.key === '+' || ev.key === '=' || ev.key === ']') {
-          ev.preventDefault();
-          void this.toggleItemFeedback(id, 'up');
-        } else if (ev.key === '-' || ev.key === '[') {
-          ev.preventDefault();
-          void this.toggleItemFeedback(id, 'down');
-        }
+      if (ev.key === 'u') {
+        ev.preventDefault();
+        this.toggleUnread(id, msg.isUnread, 'Marked unread in Gmail');
+      } else if (ev.key === 'e') {
+        ev.preventDefault();
+        this.toggleArchive(id, msg.isInInbox);
+      } else if (ev.key === 's') {
+        ev.preventDefault();
+        this.toggleStar(id);
+      } else if (ev.key === '+' || ev.key === '=' || ev.key === ']') {
+        ev.preventDefault();
+        void this.toggleItemFeedback(id, 'up');
+      } else if (ev.key === '-' || ev.key === '[') {
+        ev.preventDefault();
+        void this.toggleItemFeedback(id, 'down');
       }
-    });
-  }
+    }
+  };
 
   render(): void {
     if (!this.engine) {
