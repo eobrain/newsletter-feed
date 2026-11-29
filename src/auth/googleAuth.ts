@@ -225,12 +225,20 @@ export class GoogleAuthSession {
     });
   }
 
-  signOut(): Promise<void> {
-    const token = this.accessToken;
+  /**
+   * Drop the in-memory token and session state without revoking the user's
+   * Google Account grant (used when navigating back to the Initial screen).
+   */
+  clearLocalSession(): void {
     this.renewal = null;
     this.accessToken = null;
     this.expiresAtMs = 0;
     this.userEmailHint = undefined;
+  }
+
+  signOut(): Promise<void> {
+    const token = this.accessToken;
+    this.clearLocalSession();
 
     if (!token || !window.google?.accounts?.oauth2?.revoke) {
       return Promise.resolve();
