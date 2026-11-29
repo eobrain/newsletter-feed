@@ -164,17 +164,17 @@ export class NewsletterAppView {
 
   constructor(private readonly root: HTMLElement) {
     this.auth = new GoogleAuthSession(resolveConfiguredClientId());
-    this.auth.onReauthRequired(() => {
-      if (!this.engine || this.engine.transport.isDemo || this.sessionExpired) return;
-      this.sessionExpired = true;
-      this.render();
-    });
   }
 
   mount(): void {
     this.wasConnectedOnMount = this.root.isConnected;
     this.pushedHistoryDepth = 0;
     this.pendingProgrammaticPops = 0;
+    this.auth.onReauthRequired(() => {
+      if (!this.engine || this.engine.transport.isDemo || this.sessionExpired) return;
+      this.sessionExpired = true;
+      this.render();
+    });
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('popstate', this.onPopState);
     window.history.replaceState({ siftStage: 'initial' } satisfies SiftHistoryState, '');
@@ -425,6 +425,7 @@ export class NewsletterAppView {
       if (this.engine === engine) {
         const stepsBack = this.pushedHistoryDepth;
         this.pushedHistoryDepth = 0;
+        this.enterInitialState(false);
         if (stepsBack > 0) {
           this.pendingProgrammaticPops++;
           window.history.go(-stepsBack);
