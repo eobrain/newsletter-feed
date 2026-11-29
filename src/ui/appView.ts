@@ -155,6 +155,10 @@ export class NewsletterAppView {
   private showClientIdOverride = false;
   private showSettingsModal = false;
   private showShortcutsModal = false;
+  private showMobileArticleSheet = false;
+  private mobileSheetTriggerSelector: '#btn-mobile-more' | '#btn-mobile-source' = '#btn-mobile-more';
+  private narrowMediaQuery: MediaQueryList | null = null;
+  private darkMediaQuery: MediaQueryList | null = null;
   private toastMessage: string | null = null;
   private toastTimer: number | null = null;
   private blendSaveTimer: number | null = null;
@@ -175,6 +179,12 @@ export class NewsletterAppView {
       this.sessionExpired = true;
       this.render();
     });
+    this.narrowMediaQuery =
+      typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 820px)') : null;
+    this.darkMediaQuery =
+      typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+    this.narrowMediaQuery?.addEventListener?.('change', this.onViewportOrThemeChange);
+    this.darkMediaQuery?.addEventListener?.('change', this.onViewportOrThemeChange);
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('popstate', this.onPopState);
     window.history.replaceState({ siftStage: 'initial' } satisfies SiftHistoryState, '');
@@ -182,6 +192,10 @@ export class NewsletterAppView {
   }
 
   destroy(): void {
+    this.narrowMediaQuery?.removeEventListener?.('change', this.onViewportOrThemeChange);
+    this.narrowMediaQuery = null;
+    this.darkMediaQuery?.removeEventListener?.('change', this.onViewportOrThemeChange);
+    this.darkMediaQuery = null;
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('popstate', this.onPopState);
     this.auth.onReauthRequired(null);
@@ -258,10 +272,39 @@ export class NewsletterAppView {
 
   private isNarrowViewport(): boolean {
     if (typeof window.matchMedia === 'function') {
-      const mql = window.matchMedia('(max-width: 820px)');
-      if (mql.matches) return true;
+      return window.matchMedia('(max-width: 820px)').matches;
     }
     return window.innerWidth > 0 && window.innerWidth <= 820;
+  }
+
+  private readonly onViewportOrThemeChange = (): void => {
+    if (this.wasConnectedOnMount && !this.root.isConnected) {
+      this.destroy();
+      return;
+    }
+    const closedSheet = !this.isNarrowViewport() && this.showMobileArticleSheet;
+    if (closedSheet) {
+      this.showMobileArticleSheet = false;
+    }
+    if (this.engine && (this.selectedMessageId || closedSheet)) {
+      this.render();
+    }
+  };
+
+  private openMobileArticleSheet(triggerSelector: '#btn-mobile-more' | '#btn-mobile-source'): void {
+    this.mobileSheetTriggerSelector = triggerSelector;
+    this.showMobileArticleSheet = true;
+    this.render();
+    this.root.querySelector<HTMLButtonElement>('#btn-close-mobile-sheet')?.focus();
+  }
+
+  private closeMobileArticleSheet(opts?: { restoreFocus?: boolean }): void {
+    if (!this.showMobileArticleSheet) return;
+    this.showMobileArticleSheet = false;
+    this.render();
+    if (opts?.restoreFocus !== false && this.selectedMessageId) {
+      this.root.querySelector<HTMLButtonElement>(this.mobileSheetTriggerSelector)?.focus();
+    }
   }
 
   private enterFeedState(shouldRender = true): void {
@@ -271,6 +314,7 @@ export class NewsletterAppView {
     this.loadingBodyForId = null;
     this.showSettingsModal = false;
     this.showShortcutsModal = false;
+    this.showMobileArticleSheet = false;
     if (shouldRender) {
       this.render();
     }
@@ -303,6 +347,7 @@ export class NewsletterAppView {
     this.lastRenderedTab = null;
     this.showSettingsModal = false;
     this.showShortcutsModal = false;
+    this.showMobileArticleSheet = false;
     this.allowImagesForIds.clear();
     if (shouldRender) {
       this.render();
@@ -321,6 +366,18 @@ export class NewsletterAppView {
 
     const state = ev.state as Partial<SiftHistoryState> | null;
     const stage = state?.siftStage;
+
+    // On mobile/Android, Back (or the back gesture) while the More bottom sheet
+    // is open should dismiss only the sheet and leave the article open.
+    if (this.showMobileArticleSheet && stage === 'feed' && this.engine && this.selectedMessageId) {
+      this.pushedHistoryDepth = 2;
+      window.history.pushState(
+        { siftStage: 'article', messageId: this.selectedMessageId } satisfies SiftHistoryState,
+        '',
+      );
+      this.closeMobileArticleSheet();
+      return;
+    }
 
     if (stage === 'article' && this.engine && state?.messageId) {
       if (this.engine.getMessageById(state.messageId)) {
@@ -397,6 +454,7 @@ export class NewsletterAppView {
     this.loadingBodyForId = null;
     this.sanitizedCache = null;
     this.lastRenderedTab = null;
+    this.showMobileArticleSheet = false;
 
     // Push Feed onto browser history before loadInitial streams its first batch,
     // so clicking an article while later chunks are still loading pushes Article
@@ -572,6 +630,7 @@ export class NewsletterAppView {
 
     const wasUnread = msg.isUnread;
     this.selectedMessageId = messageId;
+    this.showMobileArticleSheet = false;
 
     if (this.activeTab === 'feed') {
       this.pinnedJustReadId = messageId;
@@ -722,12 +781,17 @@ export class NewsletterAppView {
 
     if (ev.key === '?') {
       ev.preventDefault();
+      this.showMobileArticleSheet = false;
       this.showShortcutsModal = !this.showShortcutsModal;
       this.render();
       return;
     }
 
     if (ev.key === 'Escape') {
+      if (this.showMobileArticleSheet) {
+        this.closeMobileArticleSheet();
+        return;
+      }
       if (this.showSettingsModal || this.showShortcutsModal) {
         this.showSettingsModal = false;
         this.showShortcutsModal = false;
@@ -740,7 +804,7 @@ export class NewsletterAppView {
       return;
     }
 
-    if (this.showSettingsModal || this.showShortcutsModal) return;
+    if (this.showSettingsModal || this.showShortcutsModal || this.showMobileArticleSheet) return;
 
     if (ev.key === 'j') {
       ev.preventDefault();
@@ -925,8 +989,10 @@ export class NewsletterAppView {
         ? ` (${this.syncProgress.loaded}/${this.syncProgress.total})`
         : '';
 
+    const isReadingArticle = Boolean(this.selectedMessageId && this.activeTab !== 'subscriptions');
+
     this.applyWorkspaceMarkup(`
-      <header class="topbar">
+      <header class="topbar${isReadingArticle ? ' topbar-reading-article' : ''}">
         <div class="topbar-left">
           <div class="brand-compact">
             <img src="./icon.svg" alt="" />
@@ -981,7 +1047,7 @@ export class NewsletterAppView {
           : ''
       }
 
-      <div class="workspace ${this.selectedMessageId && this.activeTab !== 'subscriptions' ? 'mobile-reading' : ''}">
+      <div class="workspace ${isReadingArticle ? 'mobile-reading' : ''}">
         ${
           this.activeTab === 'subscriptions'
             ? this.renderSubscriptionsMarkup(ranking.subscriptions)
@@ -992,6 +1058,7 @@ export class NewsletterAppView {
         }
       </div>
 
+      ${this.showMobileArticleSheet && isReadingArticle ? this.renderMobileArticleSheetMarkup() : ''}
       ${this.showSettingsModal ? this.renderSettingsModalMarkup() : ''}
       ${this.showShortcutsModal ? this.renderShortcutsModalMarkup() : ''}
     `);
@@ -1015,6 +1082,15 @@ export class NewsletterAppView {
    * (bindWorkspaceEvents runs on every render and would stack them).
    */
   private applyWorkspaceMarkup(html: string): void {
+    const activeEl = document.activeElement;
+    const focusedButtonId =
+      activeEl instanceof HTMLButtonElement &&
+      activeEl.id &&
+      /^[A-Za-z0-9_-]+$/.test(activeEl.id) &&
+      this.root.contains(activeEl)
+        ? activeEl.id
+        : null;
+
     const savedScroll =
       this.lastRenderedTab === this.activeTab
         ? SCROLL_PRESERVED_SELECTORS.map((sel) => this.root.querySelector(sel)?.scrollTop ?? 0)
@@ -1041,6 +1117,10 @@ export class NewsletterAppView {
         const el = this.root.querySelector(sel);
         if (el && savedScroll[i]) el.scrollTop = savedScroll[i];
       });
+    }
+
+    if (focusedButtonId) {
+      this.root.querySelector<HTMLButtonElement>(`#${focusedButtonId}`)?.focus({ preventScroll: true });
     }
   }
 
@@ -1223,6 +1303,16 @@ export class NewsletterAppView {
     const prefs = engine.getPrefs();
     const allowImages = prefs.alwaysLoadImages || this.allowImagesForIds.has(email.id);
 
+    const dateFormatted = email.timestampMs
+      ? new Date(email.timestampMs).toLocaleString(undefined, {
+          weekday: 'short',
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+        })
+      : email.dateHeader;
+
     let iframeHtml = '';
     let blockedCount = 0;
 
@@ -1230,9 +1320,10 @@ export class NewsletterAppView {
       iframeHtml = `<div class="reader-loading">Loading email content from Gmail…</div>`;
     } else if (this.currentBody && this.currentBody.messageId === email.id) {
       const darkMode = this.isDarkMode();
+      const inlineLeadHeader = this.isNarrowViewport();
       // Everything that affects the srcdoc. While it is unchanged, the live
       // iframe is kept in place across renders (see applyWorkspaceMarkup).
-      const renderKey = `${email.id}|${allowImages ? 1 : 0}|${darkMode ? 1 : 0}`;
+      const renderKey = `${email.id}|${allowImages ? 1 : 0}|${darkMode ? 1 : 0}|${inlineLeadHeader ? 1 : 0}`;
       let sanitized = this.sanitizedCache?.key === renderKey ? this.sanitizedCache.doc : null;
       if (!sanitized) {
         sanitized = sanitizeEmailToSrcdoc({
@@ -1240,6 +1331,13 @@ export class NewsletterAppView {
           text: this.currentBody.text,
           allowRemoteImages: allowImages,
           darkMode,
+          articleHeader: inlineLeadHeader
+            ? {
+                subject: email.subject,
+                sourceTitle: email.sourceTitle,
+                dateFormatted,
+              }
+            : undefined,
         });
         this.sanitizedCache = { key: renderKey, doc: sanitized };
       }
@@ -1256,25 +1354,112 @@ export class NewsletterAppView {
       `;
     }
 
-    const dateFormatted = email.timestampMs
-      ? new Date(email.timestampMs).toLocaleString(undefined, {
-          weekday: 'short',
-          month: 'short',
-          day: 'numeric',
-          hour: '2-digit',
-          minute: '2-digit',
-        })
-      : email.dateHeader;
-
     const pct = ranked ? Math.round(ranked.predictedInterest * 100) : 50;
+    const mobileSyncPct =
+      this.syncProgress && this.syncProgress.phase === 'fetching' && this.syncProgress.total > 0
+        ? Math.min(100, Math.max(5, Math.round((this.syncProgress.loaded / this.syncProgress.total) * 100)))
+        : null;
 
     return `
       <main class="reader-pane">
-        <div class="reader-header">
-          <div class="mobile-back-row">
-            <button id="btn-mobile-back" class="btn-secondary" type="button">← Back to list</button>
-          </div>
+        <div class="mobile-reader-bar" role="toolbar" aria-label="Article controls">
+          <button
+            id="btn-mobile-back"
+            class="mobile-bar-icon-btn"
+            type="button"
+            aria-label="Back to list"
+            title="Back to list"
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M19 12H5" />
+              <path d="m12 19-7-7 7-7" />
+            </svg>
+          </button>
 
+          <button
+            id="btn-mobile-source"
+            class="mobile-bar-title-btn"
+            type="button"
+            title="Newsletter details and actions"
+            aria-haspopup="dialog"
+            aria-expanded="${this.showMobileArticleSheet ? 'true' : 'false'}"
+          >
+            <span class="mobile-bar-source-text">${escapeHtml(email.sourceTitle)}</span>
+            ${email.isStarred ? `<span class="mobile-bar-star-indicator" aria-label="Starred">★</span>` : ''}
+          </button>
+
+          <div class="mobile-bar-actions">
+            <button
+              id="btn-mobile-item-up"
+              class="mobile-bar-icon-btn ${email.itemFeedback === 'up' ? 'is-up' : ''}"
+              type="button"
+              aria-label="Interesting email"
+              aria-pressed="${email.itemFeedback === 'up' ? 'true' : 'false'}"
+              title="Interesting email"
+            >👍</button>
+
+            <button
+              id="btn-mobile-item-down"
+              class="mobile-bar-icon-btn ${email.itemFeedback === 'down' ? 'is-down' : ''}"
+              type="button"
+              aria-label="Not interesting email"
+              aria-pressed="${email.itemFeedback === 'down' ? 'true' : 'false'}"
+              title="Not interesting email"
+            >👎</button>
+
+            ${
+              !allowImages && blockedCount > 0
+                ? `
+                  <button
+                    id="btn-mobile-load-images"
+                    class="mobile-bar-icon-btn has-badge"
+                    type="button"
+                    aria-label="Load ${blockedCount} blocked remote image${blockedCount === 1 ? '' : 's'}"
+                    title="Load ${blockedCount} remote image${blockedCount === 1 ? '' : 's'} for this email"
+                  >
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+                      <circle cx="8.5" cy="8.5" r="1.5" />
+                      <path d="m21 15-5-5L5 21" />
+                    </svg>
+                    <span class="mobile-bar-dot" aria-hidden="true"></span>
+                  </button>
+                `
+                : ''
+            }
+
+            <button
+              id="btn-mobile-more"
+              class="mobile-bar-icon-btn ${this.showMobileArticleSheet ? 'is-active' : ''}"
+              type="button"
+              aria-label="More actions and details"
+              aria-haspopup="dialog"
+              aria-expanded="${this.showMobileArticleSheet ? 'true' : 'false'}"
+              title="More actions and details"
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <circle cx="5" cy="12" r="2" />
+                <circle cx="12" cy="12" r="2" />
+                <circle cx="19" cy="12" r="2" />
+              </svg>
+            </button>
+          </div>
+          ${
+            mobileSyncPct !== null
+              ? `<div
+                   class="mobile-bar-sync-progress"
+                   role="progressbar"
+                   aria-label="Syncing messages (${this.syncProgress!.loaded} of ${this.syncProgress!.total})"
+                   aria-valuemin="0"
+                   aria-valuemax="${this.syncProgress!.total}"
+                   aria-valuenow="${this.syncProgress!.loaded}"
+                   style="width:${mobileSyncPct}%"
+                 ></div>`
+              : ''
+          }
+        </div>
+
+        <div class="reader-header">
           <h1 class="reader-subject">${escapeHtml(email.subject)}</h1>
 
           <div class="reader-byline">
@@ -1384,6 +1569,141 @@ export class NewsletterAppView {
           ${iframeHtml}
         </div>
       </main>
+    `;
+  }
+
+  private renderMobileArticleSheetMarkup(): string {
+    const engine = this.engine;
+    if (!engine || !this.selectedMessageId) return '';
+    const ranking = engine.getRanking();
+    const ranked = ranking.rankedByMessageId.get(this.selectedMessageId);
+    const email = ranked?.email ?? engine.getMessageById(this.selectedMessageId);
+    if (!email) return '';
+
+    const subSummary = ranking.subscriptions.find(
+      (s) => s.sourceEncodedKey === email.sourceEncodedKey,
+    );
+    const subFeedback: SubscriptionFeedback = subSummary?.feedback ?? 'neutral';
+    const prefs = engine.getPrefs();
+    const allowImages = prefs.alwaysLoadImages || this.allowImagesForIds.has(email.id);
+    const blockedCount =
+      this.currentBody?.messageId === email.id && this.sanitizedCache?.key.startsWith(`${email.id}|`)
+        ? this.sanitizedCache.doc.blockedRemoteImageCount
+        : 0;
+
+    const dateFormatted = email.timestampMs
+      ? new Date(email.timestampMs).toLocaleString(undefined, {
+          weekday: 'short',
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+        })
+      : email.dateHeader;
+    const pct = ranked ? Math.round(ranked.predictedInterest * 100) : 50;
+
+    return `
+      <div class="mobile-sheet-backdrop" id="mobile-sheet-backdrop">
+        <div class="mobile-sheet" role="dialog" aria-modal="true" aria-labelledby="mobile-sheet-title">
+          <div class="mobile-sheet-handle" aria-hidden="true"></div>
+
+          <div class="mobile-sheet-header">
+            <div class="mobile-sheet-heading">
+              <h2 id="mobile-sheet-title">${escapeHtml(email.sourceTitle)}</h2>
+              <div class="mobile-sheet-sender">&lt;${escapeHtml(email.senderEmail)}&gt;</div>
+            </div>
+            <button id="btn-close-mobile-sheet" class="icon-btn" type="button">Done</button>
+          </div>
+
+          <div class="mobile-sheet-section">
+            <div class="mobile-sheet-label">Newsletter ranking</div>
+            <div class="mobile-sheet-grid-2">
+              <button
+                id="btn-sheet-sub-up"
+                class="mobile-sheet-btn ${subFeedback === 'up' ? 'is-up' : ''}"
+                type="button"
+                aria-pressed="${subFeedback === 'up' ? 'true' : 'false'}"
+              >👍 More from source</button>
+              <button
+                id="btn-sheet-sub-down"
+                class="mobile-sheet-btn ${subFeedback === 'down' ? 'is-down' : ''}"
+                type="button"
+                aria-pressed="${subFeedback === 'down' ? 'true' : 'false'}"
+              >👎 Less from source</button>
+            </div>
+          </div>
+
+          <div class="mobile-sheet-section">
+            <div class="mobile-sheet-label">Mail actions</div>
+            <div class="mobile-sheet-grid-2">
+              <button
+                id="btn-sheet-star"
+                class="mobile-sheet-btn ${email.isStarred ? 'is-starred' : ''}"
+                type="button"
+                aria-pressed="${email.isStarred ? 'true' : 'false'}"
+              >${email.isStarred ? '★ Starred' : '☆ Star'}</button>
+
+              <button
+                id="btn-sheet-archive"
+                class="mobile-sheet-btn"
+                type="button"
+              >${email.isInInbox ? 'Archive' : 'Move to Inbox'}</button>
+
+              <button
+                id="btn-sheet-unread"
+                class="mobile-sheet-btn"
+                type="button"
+              >${email.isUnread ? 'Mark read' : 'Keep unread'}</button>
+
+              <button
+                id="btn-sheet-not-newsletter"
+                class="mobile-sheet-btn"
+                type="button"
+              >Not a newsletter</button>
+            </div>
+
+            ${
+              !allowImages && blockedCount > 0
+                ? `
+                  <button
+                    id="btn-sheet-load-images"
+                    class="mobile-sheet-btn mobile-sheet-btn-full"
+                    type="button"
+                  >Load ${blockedCount} blocked remote image${blockedCount === 1 ? '' : 's'}</button>
+                `
+                : ''
+            }
+
+            ${
+              email.unsubscribeUrl
+                ? `
+                  <a
+                    id="link-sheet-unsubscribe"
+                    href="${escapeHtml(email.unsubscribeUrl)}"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="mobile-sheet-btn mobile-sheet-btn-full mobile-sheet-link"
+                  >Unsubscribe from ${escapeHtml(email.sourceTitle)} ↗</a>
+                `
+                : ''
+            }
+          </div>
+
+          <div class="mobile-sheet-meta">
+            <div class="mobile-sheet-meta-subject">${escapeHtml(email.subject)}</div>
+            <div>${escapeHtml(dateFormatted)}</div>
+            <div>
+              Predicted interest: <strong>${pct}%</strong>
+              ${ranked && ranked.reasons.length > 0 ? `(${escapeHtml(ranked.reasons.join(' · '))})` : ''}
+            </div>
+            ${
+              !allowImages && blockedCount > 0
+                ? `<div>Blocked ${blockedCount} remote image${blockedCount === 1 ? '' : 's'} (including potential open-tracking pixels).</div>`
+                : ''
+            }
+          </div>
+        </div>
+      </div>
     `;
   }
 
@@ -1727,16 +2047,42 @@ export class NewsletterAppView {
       this.exitArticleToFeed(true);
     });
 
+    const toggleMobileSheet = (trigger: '#btn-mobile-more' | '#btn-mobile-source'): void => {
+      if (this.showMobileArticleSheet) {
+        this.closeMobileArticleSheet();
+      } else {
+        this.openMobileArticleSheet(trigger);
+      }
+    };
+    this.root.querySelector('#btn-mobile-source')?.addEventListener('click', () => {
+      toggleMobileSheet('#btn-mobile-source');
+    });
+    this.root.querySelector('#btn-mobile-more')?.addEventListener('click', () => {
+      toggleMobileSheet('#btn-mobile-more');
+    });
+    this.root.querySelector('#btn-close-mobile-sheet')?.addEventListener('click', () => {
+      this.closeMobileArticleSheet();
+    });
+    this.root.querySelector('#mobile-sheet-backdrop')?.addEventListener('click', (ev) => {
+      if (ev.target === ev.currentTarget) {
+        this.closeMobileArticleSheet();
+      }
+    });
+
     if (this.selectedMessageId) {
       const id = this.selectedMessageId;
       const msg = engine.getMessageById(id);
 
-      this.root.querySelector('#btn-item-up')?.addEventListener('click', () => {
+      const handleItemUp = (): void => {
         void this.toggleItemFeedback(id, 'up');
-      });
-      this.root.querySelector('#btn-item-down')?.addEventListener('click', () => {
+      };
+      const handleItemDown = (): void => {
         void this.toggleItemFeedback(id, 'down');
-      });
+      };
+      this.root.querySelector('#btn-item-up')?.addEventListener('click', handleItemUp);
+      this.root.querySelector('#btn-mobile-item-up')?.addEventListener('click', handleItemUp);
+      this.root.querySelector('#btn-item-down')?.addEventListener('click', handleItemDown);
+      this.root.querySelector('#btn-mobile-item-down')?.addEventListener('click', handleItemDown);
 
       if (msg) {
         const subSummary = engine
@@ -1744,26 +2090,37 @@ export class NewsletterAppView {
           .subscriptions.find((s) => s.sourceEncodedKey === msg.sourceEncodedKey);
         const curSubFb: SubscriptionFeedback = subSummary?.feedback ?? 'neutral';
 
-        this.root.querySelector('#btn-sub-up')?.addEventListener('click', () => {
+        const handleSubUp = (): void => {
           void this.toggleSubFeedback(msg.sourceEncodedKey, curSubFb, 'up');
-        });
-        this.root.querySelector('#btn-sub-down')?.addEventListener('click', () => {
+        };
+        const handleSubDown = (): void => {
           void this.toggleSubFeedback(msg.sourceEncodedKey, curSubFb, 'down');
-        });
+        };
+        this.root.querySelector('#btn-sub-up')?.addEventListener('click', handleSubUp);
+        this.root.querySelector('#btn-sheet-sub-up')?.addEventListener('click', handleSubUp);
+        this.root.querySelector('#btn-sub-down')?.addEventListener('click', handleSubDown);
+        this.root.querySelector('#btn-sheet-sub-down')?.addEventListener('click', handleSubDown);
 
-        this.root.querySelector('#btn-toggle-star')?.addEventListener('click', () => {
+        const handleStar = (): void => {
           this.toggleStar(id);
-        });
+        };
+        this.root.querySelector('#btn-toggle-star')?.addEventListener('click', handleStar);
+        this.root.querySelector('#btn-sheet-star')?.addEventListener('click', handleStar);
 
-        this.root.querySelector('#btn-toggle-archive')?.addEventListener('click', () => {
+        const handleArchive = (): void => {
           this.toggleArchive(id, msg.isInInbox);
-        });
+        };
+        this.root.querySelector('#btn-toggle-archive')?.addEventListener('click', handleArchive);
+        this.root.querySelector('#btn-sheet-archive')?.addEventListener('click', handleArchive);
 
-        this.root.querySelector('#btn-toggle-unread')?.addEventListener('click', () => {
+        const handleUnread = (): void => {
           this.toggleUnread(id, msg.isUnread, 'Marked unread — returned to main feed');
-        });
+        };
+        this.root.querySelector('#btn-toggle-unread')?.addEventListener('click', handleUnread);
+        this.root.querySelector('#btn-sheet-unread')?.addEventListener('click', handleUnread);
 
-        this.root.querySelector('#btn-not-newsletter')?.addEventListener('click', () => {
+        const handleExcludeSender = (): void => {
+          this.showMobileArticleSheet = false;
           void this.runAction(() => engine.setSubscriptionRule(msg.sourceEncodedKey, 'exclude'), {
             failure: `Could not exclude "${msg.sourceTitle}"`,
             success: `Excluded "${msg.sourceTitle}" from newsletter feed`,
@@ -1771,11 +2128,29 @@ export class NewsletterAppView {
               this.exitArticleToFeed(false);
             },
           });
-        });
+        };
+        this.root.querySelector('#btn-not-newsletter')?.addEventListener('click', handleExcludeSender);
+        this.root.querySelector('#btn-sheet-not-newsletter')?.addEventListener('click', handleExcludeSender);
 
-        this.root.querySelector('#btn-load-images-once')?.addEventListener('click', () => {
+        const handleLoadImages = (): void => {
+          const wasSheetOpen = this.showMobileArticleSheet;
           this.allowImagesForIds.add(id);
-          this.render();
+          if (wasSheetOpen) {
+            this.closeMobileArticleSheet();
+          } else {
+            this.render();
+          }
+        };
+        this.root.querySelector('#btn-load-images-once')?.addEventListener('click', handleLoadImages);
+        this.root.querySelector('#btn-mobile-load-images')?.addEventListener('click', handleLoadImages);
+        this.root.querySelector('#btn-sheet-load-images')?.addEventListener('click', handleLoadImages);
+
+        this.root.querySelector('#link-sheet-unsubscribe')?.addEventListener('click', () => {
+          window.setTimeout(() => {
+            if (this.showMobileArticleSheet) {
+              this.closeMobileArticleSheet({ restoreFocus: false });
+            }
+          }, 0);
         });
       }
     }
