@@ -1182,6 +1182,7 @@ kbd {
   }
 
   .mobile-reader-bar {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 2px;
@@ -1190,6 +1191,16 @@ kbd {
     background: var(--bg-surface);
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
+  }
+
+  .mobile-bar-sync-progress {
+    position: absolute;
+    left: 0;
+    bottom: -1px;
+    height: 2px;
+    background: var(--accent);
+    pointer-events: none;
+    transition: width 0.2s ease;
   }
 
   .mobile-bar-title-btn {

@@ -156,6 +156,7 @@ export class NewsletterAppView {
   private showSettingsModal = false;
   private showShortcutsModal = false;
   private showMobileArticleSheet = false;
+  private mobileSheetTriggerSelector: '#btn-mobile-more' | '#btn-mobile-source' = '#btn-mobile-more';
   private narrowMediaQuery: MediaQueryList | null = null;
   private darkMediaQuery: MediaQueryList | null = null;
   private toastMessage: string | null = null;
@@ -290,6 +291,22 @@ export class NewsletterAppView {
     }
   };
 
+  private openMobileArticleSheet(triggerSelector: '#btn-mobile-more' | '#btn-mobile-source'): void {
+    this.mobileSheetTriggerSelector = triggerSelector;
+    this.showMobileArticleSheet = true;
+    this.render();
+    this.root.querySelector<HTMLButtonElement>('#btn-close-mobile-sheet')?.focus();
+  }
+
+  private closeMobileArticleSheet(opts?: { restoreFocus?: boolean }): void {
+    if (!this.showMobileArticleSheet) return;
+    this.showMobileArticleSheet = false;
+    this.render();
+    if (opts?.restoreFocus !== false && this.selectedMessageId) {
+      this.root.querySelector<HTMLButtonElement>(this.mobileSheetTriggerSelector)?.focus();
+    }
+  }
+
   private enterFeedState(shouldRender = true): void {
     this.selectedMessageId = null;
     this.pinnedJustReadId = null;
@@ -349,6 +366,18 @@ export class NewsletterAppView {
 
     const state = ev.state as Partial<SiftHistoryState> | null;
     const stage = state?.siftStage;
+
+    // On mobile/Android, Back (or the back gesture) while the More bottom sheet
+    // is open should dismiss only the sheet and leave the article open.
+    if (this.showMobileArticleSheet && stage === 'feed' && this.engine && this.selectedMessageId) {
+      this.pushedHistoryDepth = 2;
+      window.history.pushState(
+        { siftStage: 'article', messageId: this.selectedMessageId } satisfies SiftHistoryState,
+        '',
+      );
+      this.closeMobileArticleSheet();
+      return;
+    }
 
     if (stage === 'article' && this.engine && state?.messageId) {
       if (this.engine.getMessageById(state.messageId)) {
@@ -760,8 +789,7 @@ export class NewsletterAppView {
 
     if (ev.key === 'Escape') {
       if (this.showMobileArticleSheet) {
-        this.showMobileArticleSheet = false;
-        this.render();
+        this.closeMobileArticleSheet();
         return;
       }
       if (this.showSettingsModal || this.showShortcutsModal) {
@@ -1054,6 +1082,15 @@ export class NewsletterAppView {
    * (bindWorkspaceEvents runs on every render and would stack them).
    */
   private applyWorkspaceMarkup(html: string): void {
+    const activeEl = document.activeElement;
+    const focusedButtonId =
+      activeEl instanceof HTMLButtonElement &&
+      activeEl.id &&
+      /^[A-Za-z0-9_-]+$/.test(activeEl.id) &&
+      this.root.contains(activeEl)
+        ? activeEl.id
+        : null;
+
     const savedScroll =
       this.lastRenderedTab === this.activeTab
         ? SCROLL_PRESERVED_SELECTORS.map((sel) => this.root.querySelector(sel)?.scrollTop ?? 0)
@@ -1080,6 +1117,10 @@ export class NewsletterAppView {
         const el = this.root.querySelector(sel);
         if (el && savedScroll[i]) el.scrollTop = savedScroll[i];
       });
+    }
+
+    if (focusedButtonId) {
+      this.root.querySelector<HTMLButtonElement>(`#${focusedButtonId}`)?.focus({ preventScroll: true });
     }
   }
 
@@ -1314,6 +1355,10 @@ export class NewsletterAppView {
     }
 
     const pct = ranked ? Math.round(ranked.predictedInterest * 100) : 50;
+    const mobileSyncPct =
+      this.syncProgress && this.syncProgress.phase === 'fetching' && this.syncProgress.total > 0
+        ? Math.min(100, Math.max(5, Math.round((this.syncProgress.loaded / this.syncProgress.total) * 100)))
+        : null;
 
     return `
       <main class="reader-pane">
@@ -1399,6 +1444,19 @@ export class NewsletterAppView {
               </svg>
             </button>
           </div>
+          ${
+            mobileSyncPct !== null
+              ? `<div
+                   class="mobile-bar-sync-progress"
+                   role="progressbar"
+                   aria-label="Syncing messages (${this.syncProgress!.loaded} of ${this.syncProgress!.total})"
+                   aria-valuemin="0"
+                   aria-valuemax="${this.syncProgress!.total}"
+                   aria-valuenow="${this.syncProgress!.loaded}"
+                   style="width:${mobileSyncPct}%"
+                 ></div>`
+              : ''
+          }
         </div>
 
         <div class="reader-header">
@@ -1989,20 +2047,25 @@ export class NewsletterAppView {
       this.exitArticleToFeed(true);
     });
 
-    const toggleMobileSheet = (): void => {
-      this.showMobileArticleSheet = !this.showMobileArticleSheet;
-      this.render();
+    const toggleMobileSheet = (trigger: '#btn-mobile-more' | '#btn-mobile-source'): void => {
+      if (this.showMobileArticleSheet) {
+        this.closeMobileArticleSheet();
+      } else {
+        this.openMobileArticleSheet(trigger);
+      }
     };
-    this.root.querySelector('#btn-mobile-source')?.addEventListener('click', toggleMobileSheet);
-    this.root.querySelector('#btn-mobile-more')?.addEventListener('click', toggleMobileSheet);
+    this.root.querySelector('#btn-mobile-source')?.addEventListener('click', () => {
+      toggleMobileSheet('#btn-mobile-source');
+    });
+    this.root.querySelector('#btn-mobile-more')?.addEventListener('click', () => {
+      toggleMobileSheet('#btn-mobile-more');
+    });
     this.root.querySelector('#btn-close-mobile-sheet')?.addEventListener('click', () => {
-      this.showMobileArticleSheet = false;
-      this.render();
+      this.closeMobileArticleSheet();
     });
     this.root.querySelector('#mobile-sheet-backdrop')?.addEventListener('click', (ev) => {
       if (ev.target === ev.currentTarget) {
-        this.showMobileArticleSheet = false;
-        this.render();
+        this.closeMobileArticleSheet();
       }
     });
 
@@ -2070,9 +2133,13 @@ export class NewsletterAppView {
         this.root.querySelector('#btn-sheet-not-newsletter')?.addEventListener('click', handleExcludeSender);
 
         const handleLoadImages = (): void => {
+          const wasSheetOpen = this.showMobileArticleSheet;
           this.allowImagesForIds.add(id);
-          this.showMobileArticleSheet = false;
-          this.render();
+          if (wasSheetOpen) {
+            this.closeMobileArticleSheet();
+          } else {
+            this.render();
+          }
         };
         this.root.querySelector('#btn-load-images-once')?.addEventListener('click', handleLoadImages);
         this.root.querySelector('#btn-mobile-load-images')?.addEventListener('click', handleLoadImages);
@@ -2081,8 +2148,7 @@ export class NewsletterAppView {
         this.root.querySelector('#link-sheet-unsubscribe')?.addEventListener('click', () => {
           window.setTimeout(() => {
             if (this.showMobileArticleSheet) {
-              this.showMobileArticleSheet = false;
-              this.render();
+              this.closeMobileArticleSheet({ restoreFocus: false });
             }
           }, 0);
         });

@@ -247,4 +247,60 @@ describe('Mobile reader Option A layout & scrollable in-srcdoc article lead', ()
     view.destroy();
     expect(media.listenerCount()).toBe(0);
   });
+
+  it('dismisses only the More sheet on browser Back (preserving the open article and live iframe) and manages modal focus', async () => {
+    installViewportMatchMedia(true);
+    const { root } = mountApp();
+
+    root.querySelector<HTMLButtonElement>('#btn-demo-mode')!.click();
+    await flush();
+
+    root.querySelector<HTMLLIElement>('.feed-item[data-msgid="demo-2"]')!.click();
+    await flush();
+
+    const frame = root.querySelector<HTMLIFrameElement>('iframe.reader-iframe')!;
+    expect(frame).not.toBeNull();
+
+    // Open sheet via More button -> focus moves onto "Done" inside the modal sheet
+    const moreBtn = root.querySelector<HTMLButtonElement>('#btn-mobile-more')!;
+    moreBtn.focus();
+    moreBtn.click();
+    await flush();
+    expect(root.querySelector('#mobile-sheet-backdrop')).not.toBeNull();
+    expect(document.activeElement).toBe(root.querySelector('#btn-close-mobile-sheet'));
+
+    // Activating a button inside the sheet keeps focus on that button across re-renders
+    const starBtn = root.querySelector<HTMLButtonElement>('#btn-sheet-star')!;
+    starBtn.focus();
+    starBtn.click();
+    await flush();
+    expect(document.activeElement).toBe(root.querySelector('#btn-sheet-star'));
+
+    // First browser Back dismisses ONLY the sheet, keeps the article & live iframe, and restores focus to More
+    window.history.back();
+    await flush();
+    expect(root.querySelector('#mobile-sheet-backdrop')).toBeNull();
+    expect(root.querySelector('.workspace')?.classList.contains('mobile-reading')).toBe(true);
+    expect(root.querySelector('iframe.reader-iframe')).toBe(frame);
+    expect(document.activeElement).toBe(root.querySelector('#btn-mobile-more'));
+
+    // Opening via the publication title button and closing via "Done" restores focus to the title button
+    root.querySelector<HTMLButtonElement>('#btn-mobile-source')!.click();
+    await flush();
+    expect(document.activeElement).toBe(root.querySelector('#btn-close-mobile-sheet'));
+    root.querySelector<HTMLButtonElement>('#btn-close-mobile-sheet')!.click();
+    await flush();
+    expect(document.activeElement).toBe(root.querySelector('#btn-mobile-source'));
+
+    // Next browser Back exits Article -> Feed, and one more Back exits Feed -> Initial
+    window.history.back();
+    await flush();
+    expect(root.querySelector('.workspace')?.classList.contains('mobile-reading')).toBe(false);
+    expect(root.querySelector('.workspace')).not.toBeNull();
+
+    window.history.back();
+    await flush();
+    expect(root.querySelector('#btn-google-signin')).not.toBeNull();
+    expect(root.querySelector('.workspace')).toBeNull();
+  });
 });
