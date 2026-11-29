@@ -144,6 +144,12 @@ function neutralizeStyleBreakout(cssText: string): string {
   return cssText.replace(/</g, '\\3C ');
 }
 
+export interface ArticleLeadHeader {
+  subject: string;
+  sourceTitle: string;
+  dateFormatted: string;
+}
+
 export interface SanitizedEmailDocument {
   srcdoc: string;
   blockedRemoteImageCount: number;
@@ -154,8 +160,9 @@ export function sanitizeEmailToSrcdoc(params: {
   text: string | null;
   allowRemoteImages: boolean;
   darkMode: boolean;
+  articleHeader?: ArticleLeadHeader;
 }): SanitizedEmailDocument {
-  const { html, text, allowRemoteImages, darkMode } = params;
+  const { html, text, allowRemoteImages, darkMode, articleHeader } = params;
   let blockedRemoteImageCount = 0;
 
   let sanitizedMarkup = '';
@@ -297,6 +304,23 @@ export function sanitizeEmailToSrcdoc(params: {
   const wrapperBg = darkMode ? '#161920' : '#ffffff';
   const wrapperFg = darkMode ? '#e5e7eb' : '#1e293b';
   const linkColor = darkMode ? '#60a5fa' : '#1d4ed8';
+  const leadSubtleFg = darkMode ? '#94a3b8' : '#64748b';
+  const leadBorder = darkMode ? '#2b303c' : '#e2e8f0';
+
+  let leadMarkup = '';
+  if (articleHeader) {
+    const subjectText = articleHeader.subject.trim() || '(No subject)';
+    const bylineParts = [articleHeader.sourceTitle, articleHeader.dateFormatted]
+      .map((part) => part.trim())
+      .filter(Boolean);
+    leadMarkup =
+      `<div class="sift-article-lead" role="region" aria-label="Article header">` +
+      `<div class="sift-article-title" role="heading" aria-level="1">${escapeHtml(subjectText)}</div>` +
+      (bylineParts.length > 0
+        ? `<div class="sift-article-byline">${escapeHtml(bylineParts.join(' · '))}</div>`
+        : '') +
+      `</div>\n`;
+  }
 
   const srcdoc = `<!DOCTYPE html>
 <html lang="en">
@@ -321,6 +345,41 @@ export function sanitizeEmailToSrcdoc(params: {
     margin: 0 auto;
     padding: 24px 20px 56px;
     box-sizing: border-box;
+  }
+  .sift-email-canvas.sift-has-lead {
+    padding: 14px 16px 48px;
+  }
+  .sift-article-lead {
+    display: block !important;
+    margin: 0 0 18px !important;
+    padding: 6px 8px 14px !important;
+    border-radius: 6px 6px 0 0 !important;
+    background: ${wrapperBg} !important;
+    color: ${wrapperFg} !important;
+    border-bottom: 1px solid ${leadBorder} !important;
+    text-align: left !important;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif !important;
+  }
+  .sift-article-title {
+    display: block !important;
+    margin: 0 0 6px !important;
+    padding: 0 !important;
+    color: ${wrapperFg} !important;
+    font-family: inherit !important;
+    font-size: 19px !important;
+    font-weight: 700 !important;
+    line-height: 1.3 !important;
+    letter-spacing: -0.01em !important;
+  }
+  .sift-article-byline {
+    display: block !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    color: ${leadSubtleFg} !important;
+    font-family: inherit !important;
+    font-size: 12.5px !important;
+    font-weight: 400 !important;
+    line-height: 1.4 !important;
   }
   img, video, svg {
     max-width: 100% !important;
@@ -356,7 +415,7 @@ export function sanitizeEmailToSrcdoc(params: {
 </style>
 </head>
 <body>
-  <div class="sift-email-canvas">${sanitizedMarkup}</div>
+  <div class="sift-email-canvas${articleHeader ? ' sift-has-lead' : ''}">${leadMarkup}${sanitizedMarkup}</div>
 </body>
 </html>`;
 
@@ -368,7 +427,8 @@ function escapeHtml(raw: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function linkifyPlainText(text: string): string {
