@@ -2,7 +2,9 @@
 
 Sift is a static web application for reading email newsletters directly from a Gmail account, ordering unread issues by a combination of recency and predicted interestingness. Because there is no backend server or database, any user can authorize their own Gmail account in the browser, and all state stays in Gmail.
 
-Live deployment: https://newsletter-feed.netlify.app/
+Live deployment: https://sift.eamonn.org/ (also mirrored at https://newsletter-feed.netlify.app/)
+
+Privacy Policy: https://sift.eamonn.org/privacy.html · Terms of Service: https://sift.eamonn.org/terms.html
 
 ## Running Locally
 
@@ -28,8 +30,10 @@ Because this is a purely client-side application, it uses the Google Identity Se
 
 1. In the Google Cloud Console, enable the Gmail API for a project.
 2. On the Google Auth Platform configuration page, add the `https://www.googleapis.com/auth/gmail.modify` scope. While the app is in Testing mode on Google Cloud, add the Gmail addresses that will use it under Test Users.
-3. Create an OAuth 2.0 Client ID of type "Web application" and add your origin (`https://newsletter-feed.netlify.app` for Netlify, or `http://localhost:5173` for local development, with no trailing slash) under Authorized JavaScript origins.
+3. Create an OAuth 2.0 Client ID of type "Web application" and add your origin (`https://sift.eamonn.org` for production, `https://newsletter-feed.netlify.app` for Netlify previews, or `http://localhost:5173` for local development, with no trailing slash) under Authorized JavaScript origins.
 4. Either set `VITE_GOOGLE_CLIENT_ID` in Netlify's environment variables (or `.env.local` locally) before building, pass `?client_id=YOUR_CLIENT_ID` in the URL, or paste the Client ID into the sign-in form.
+
+For instructions on moving a deployment out of Google Cloud's Testing mode and completing Google OAuth Brand and Restricted Scope verification, see [docs/google-oauth-verification.md](./docs/google-oauth-verification.md).
 
 ## How State Is Stored in Gmail
 

@@ -4,14 +4,44 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#1e3a5f" />
-    <meta name="description" content="Gmail-backed newsletter feed reader with learned interestingness ranking." />
+    <meta name="description" content="Sift is a client-side newsletter feed reader backed directly by your own Gmail account, with learned interestingness ranking and all state synced in Gmail." />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="apple-touch-icon" href="./icon-192.png" />
     <link rel="manifest" href="./manifest.webmanifest" />
-    <title>Sift — Newsletter Feed Reader</title>
+    <title>Sift</title>
     <script src="https://accounts.google.com/gsi/client" async defer></script>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <main class="auth-shell">
+        <section class="auth-card">
+          <div class="auth-brand">
+            <img src="./icon.svg" alt="Sift logo" />
+            <div>
+              <h1>Sift</h1>
+            </div>
+          </div>
+          <p class="auth-lead">
+            A static newsletter feed reader backed directly by your own Gmail account.
+            Reads your recent subscriptions, predicts how interesting each issue is, and syncs read, star, archive, and rating state in Gmail.
+          </p>
+          <div class="auth-guarantees">
+            <ul>
+              <li><strong>No server database:</strong> Runs entirely in your browser against <code>gmail.googleapis.com</code>.</li>
+              <li><strong>All state in Gmail:</strong> Uses native <code>UNREAD</code>, <code>STARRED</code>, and <code>INBOX</code> state plus hidden <code>NewsletterFeed/*</code> labels.</li>
+              <li><strong>Never deletes mail:</strong> Requests <code>gmail.modify</code> only and never calls delete or trash.</li>
+            </ul>
+          </div>
+          <footer class="auth-footer" aria-label="Legal and source links">
+            <a href="/privacy.html">Privacy Policy</a>
+            <span aria-hidden="true">·</span>
+            <a href="/terms.html">Terms of Service</a>
+            <span aria-hidden="true">·</span>
+            <a href="https://github.com/eobrain/newsletter-feed" target="_blank" rel="noopener noreferrer">Source Code</a>
+          </footer>
+        </section>
+      </main>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

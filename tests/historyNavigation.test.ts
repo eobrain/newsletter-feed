@@ -74,7 +74,7 @@ describe('Browser Back/Forward navigation (Initial <-> Feed <-> Article)', () =>
     window.history.back();
     await flush();
     expect(isInitialScreen(root)).toBe(true);
-    expect(root.querySelector('#btn-google-signin')?.textContent).toContain('Authorize with Gmail');
+    expect(root.querySelector('#btn-google-signin')?.textContent).toContain('Sign in with Google');
   });
 
   it('moves directly from Feed to Initial on browser Back when no article was opened', async () => {
