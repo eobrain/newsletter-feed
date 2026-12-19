@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sift Privacy Policy</title>
+    <meta name="description" content="Privacy Policy for Sift, a client-side Gmail newsletter feed reader." />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="stylesheet" href="./policy.css" />
+  </head>
+  <body>
+    <main class="policy-shell">
+      <header class="policy-header">
+        <a class="policy-brand" href="./">
+          <img src="./icon.svg" alt="" />
+          <span>Sift</span>
+        </a>
+        <nav class="policy-nav" aria-label="Legal navigation">
+          <a href="./">Open Sift</a>
+          <a href="./terms.html">Terms of Service</a>
+        </nav>
+      </header>
+
+      <h1>Sift Privacy Policy</h1>
+      <p class="policy-updated">Last updated: 2026-12-19</p>
+
+      <p>
+        Sift (<a href="https://sift.eamonn.org/">https://sift.eamonn.org/</a>) is an open-source, static web application built and maintained by Éamonn O'Brien-Strain for reading and ranking email newsletters directly from your own Gmail account. Because Sift has no backend server or database, your email content, OAuth access token, and reading preferences never pass through any server operated by me or by any third party other than Google.
+      </p>
+
+      <h2>Architecture</h2>
+      <p>
+        When you load Sift in your browser, your device downloads static HTML, CSS, and JavaScript files (the full source code is public at <a href="https://github.com/eobrain/newsletter-feed" target="_blank" rel="noopener noreferrer">github.com/eobrain/newsletter-feed</a>). After you sign in with Google, your browser communicates directly with <code>https://gmail.googleapis.com</code> over HTTPS.
+      </p>
+      <p>
+        Sift includes no analytics scripts, no crash-reporting SDKs, no advertising trackers, and no calls to external artificial intelligence or machine-learning APIs. An HTTP <code>Content-Security-Policy</code> header on the application restricts outbound browser network requests (<code>connect-src</code>) to the application origin and Google's OAuth and Gmail API endpoints.
+      </p>
+
+      <h2>Google User Data Accessed</h2>
+      <p>
+        When you click <strong>Sign in with Google</strong>, Sift requests a single Google OAuth 2.0 scope: <code>https://www.googleapis.com/auth/gmail.modify</code>. Using that token inside your browser tab, Sift accesses:
+      </p>
+      <ol>
+        <li>Your Gmail address (via <code>users.getProfile</code>), so the interface can show which account is connected and pass a hint when renewing an expired session.</li>
+        <li>Recent message headers, short snippets, label IDs, and message bodies (via <code>users.messages.list</code> and <code>users.messages.get</code>) within your selected time window (7 to 30 days, capped at 180 recent messages).</li>
+        <li>Your mailbox label list (via <code>users.labels.list</code>), including native system labels (<code>UNREAD</code>, <code>STARRED</code>, <code>INBOX</code>) and the hidden <code>NewsletterFeed/*</code> user labels that Sift creates to sync your settings and ratings.</li>
+      </ol>
+
+      <h2>How Data Is Used and Stored</h2>
+      <p>
+        Sift uses the Gmail data listed above solely inside your browser to provide the newsletter reader interface:
+      </p>
+      <ol>
+        <li>Detecting newsletter subscriptions from bulk mail headers such as <code>List-Unsubscribe</code> and <code>List-Id</code> while filtering out ordinary personal mail and receipts.</li>
+        <li>Computing an in-browser interestingness score from your past read rate, stars, and explicit ratings so unread issues can be ordered by a blend of recency and predicted interest.</li>
+        <li>Rendering the issue you select inside a sandboxed <code>&lt;iframe&gt;</code>, and updating labels in your own Gmail account when you read, mark unread, star, archive, rate an issue or publication, exclude a sender, or change reader settings.</li>
+      </ol>
+      <p>
+        Sift does not store tokens, email messages, or preferences in <code>localStorage</code>, <code>sessionStorage</code>, <code>IndexedDB</code>, or browser cookies. Fetched messages and your short-lived OAuth access token exist only in volatile JavaScript memory for the life of the open tab, and are discarded immediately when you close or reload the tab.
+      </p>
+      <p>
+        All persistent state lives in your own Gmail account through native system labels and hidden <code>NewsletterFeed/*</code> labels (created with <code>labelListVisibility: "labelHide"</code> and <code>messageListVisibility: "hide"</code>). Sift blocks <code>messages.delete</code>, <code>messages.trash</code>, <code>batchDelete</code>, <code>TRASH</code>, and <code>SPAM</code> operations in client code, so it never deletes or trashes your mail.
+      </p>
+
+      <h2>Data Sharing and Transfers</h2>
+      <p>
+        Sift does not share, transfer, sell, or disclose Google user data to any third party. Because the application runs locally in your browser without a backend server, neither I nor any external vendor ever receives your Gmail messages, headers, labels, or OAuth tokens.
+      </p>
+
+      <h2>Google API Services Limited Use Disclosure</h2>
+      <div class="policy-callout">
+        <p>
+          Sift's use and transfer to any other app of information received from Google APIs will adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noopener noreferrer">Google API Services User Data Policy</a>, including the Limited Use requirements.
+        </p>
+        <p>
+          In particular, Sift does not transfer Google user data to external servers, does not use Google user data for serving advertisements, does not allow any human other than the authenticated account holder to read Gmail data, and does not use Google Workspace API data to develop, improve, or train generalized artificial intelligence or machine-learning models. The statistical ranking model in Sift runs ephemerally in memory inside your browser tab over your own fetched messages and is discarded when the tab closes.
+        </p>
+      </div>
+
+      <h2>Remote Images and Tracking Protection</h2>
+      <p>
+        Many HTML newsletters embed remote <code>http(s)</code> images and 1x1 tracking pixels that report opens back to the sender. By default, Sift strips active scripts and blocks all remote images and external media inside the sandboxed email viewer until you explicitly load images for an email or enable the "Always load remote images" preference. If you choose to load remote images, your browser fetches those image URLs directly from the newsletter sender's image host with <code>referrerpolicy="no-referrer"</code>.
+      </p>
+
+      <h2>Revoking Access and Deleting State</h2>
+      <ol>
+        <li>Clicking <strong>Sign out</strong> in Sift clears all in-memory mailbox data and calls Google's token revocation endpoint (<code>https://oauth2.googleapis.com/revoke</code>).</li>
+        <li>You can review or revoke Sift's access to your Google account at any time on your <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener noreferrer">Google Account Permissions</a> page.</li>
+        <li>If you want to remove the ratings and reader settings Sift stored in your mailbox, open Gmail desktop settings under <strong>Settings &rarr; See all settings &rarr; Labels</strong> and delete the <code>NewsletterFeed</code> labels. Deleting a label in Gmail removes only the label tag and leaves all of your email messages intact.</li>
+      </ol>
+
+      <h2>Contact</h2>
+      <p>
+        If you have questions about this policy or how Sift handles Gmail data, email Éamonn O'Brien-Strain at <a href="mailto:e@obrain.com">e@obrain.com</a> or open an issue at <a href="https://github.com/eobrain/newsletter-feed/issues" target="_blank" rel="noopener noreferrer">github.com/eobrain/newsletter-feed/issues</a>.
+      </p>
+
+      <footer class="policy-footer">
+        <a href="./">Back to Sift</a>
+        <a href="./terms.html">Terms of Service</a>
+        <a href="https://github.com/eobrain/newsletter-feed" target="_blank" rel="noopener noreferrer">Source Code on GitHub</a>
+      </footer>
+    </main>
+  </body>
+</html>

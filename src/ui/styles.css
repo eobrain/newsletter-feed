@@ -185,6 +185,53 @@ button {
   gap: 10px;
 }
 
+.btn-google-signin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 9px 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid #747775;
+  background: #ffffff;
+  color: #1f1f1f;
+  font-family: Roboto, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-weight: 500;
+  font-size: 14px;
+  letter-spacing: 0.01em;
+  transition: background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.btn-google-signin:hover:not(:disabled) {
+  background: #f2f2f2;
+  box-shadow: 0 1px 2px rgba(60, 64, 67, 0.25);
+}
+
+.btn-google-signin:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.google-g-icon {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+
+@media (prefers-color-scheme: dark) {
+  .btn-google-signin {
+    background: #131314;
+    border-color: #8e918f;
+    color: #e3e3e3;
+  }
+
+  .btn-google-signin:hover:not(:disabled) {
+    background: #1f2022;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  }
+}
+
 .btn-primary {
   display: inline-flex;
   align-items: center;
@@ -251,6 +298,29 @@ button {
   background: var(--bg-subtle);
   padding: 1px 5px;
   border-radius: 4px;
+}
+
+.auth-footer {
+  margin-top: 22px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.auth-footer a {
+  color: var(--text-secondary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.auth-footer a:hover {
+  color: var(--accent);
 }
 
 .error-banner {

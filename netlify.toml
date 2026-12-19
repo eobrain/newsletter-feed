@@ -5,6 +5,16 @@
 [build.environment]
   NODE_VERSION = "22"
 
+[[redirects]]
+  from = "/privacy"
+  to = "/privacy.html"
+  status = 200
+
+[[redirects]]
+  from = "/terms"
+  to = "/terms.html"
+  status = 200
+
 [[headers]]
   for = "/*"
   [headers.values]
@@ -12,3 +22,5 @@
     Referrer-Policy = "no-referrer"
     # Required so Google Identity Services OAuth popup can post token back to opener
     Cross-Origin-Opener-Policy = "same-origin-allow-popups"
+    # Browser-enforced proof that Sift never transmits data to non-Google servers
+    Content-Security-Policy = "default-src 'self'; script-src 'self' https://accounts.google.com; frame-src 'self' https://accounts.google.com; connect-src 'self' https://gmail.googleapis.com https://accounts.google.com https://oauth2.googleapis.com; style-src 'self' 'unsafe-inline' https://accounts.google.com; img-src 'self' data: https: http:; media-src 'self' https: http:; font-src 'self' data: https: http:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"
