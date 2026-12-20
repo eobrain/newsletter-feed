@@ -91,23 +91,23 @@ Sift (https://sift.eamonn.org/) is a free, open-source, purely client-side web a
 ### Justification for `https://www.googleapis.com/auth/gmail.modify` (Why Narrower Scopes Are Insufficient)
 
 ```text
-Sift requires https://www.googleapis.com/auth/gmail.modify because its core functionality both displays full newsletter bodies and modifies message and user labels in the user's Gmail account, while never deleting mail:
+Sift requires gmail.modify because it both renders full newsletter bodies and syncs all reader state directly in the user's Gmail labels, with no backend server:
 
-1. Why gmail.metadata and gmail.labels are insufficient: Sift is a newsletter reader that renders the full MIME HTML/plain-text body and inline cid: attachments of newsletter emails (via users.messages.get with format=full), which gmail.metadata and gmail.labels do not permit.
-2. Why gmail.readonly is insufficient: Because Sift has no backend server or external database, all user state is stored directly in the user's Gmail account. When a user reads an issue, marks it unread, stars it, archives it, rates an issue or subscription, excludes a non-newsletter sender, or updates reader settings, Sift modifies native labels (UNREAD, STARRED, INBOX) via users.messages.modify and creates/updates hidden NewsletterFeed/* user labels via users.labels.create and users.labels.patch.
-3. Why full mail.google.com access is NOT requested: Sift never permanently deletes messages. Furthermore, Sift explicitly blocks messages.delete, messages.trash, batchDelete, TRASH, and SPAM label mutations at runtime in client code.
+1. Why gmail.metadata and gmail.labels are insufficient: Sift is a newsletter reader that renders full MIME HTML/text bodies and inline cid: images (users.messages.get format=full), which metadata/labels scopes forbid.
+2. Why gmail.readonly is insufficient: With no backend database, all user state lives in Gmail. Reading, marking unread, starring, archiving, rating newsletters, excluding senders, and saving settings modify UNREAD, STARRED, and INBOX (users.messages.modify) and create or update hidden NewsletterFeed/* labels (users.labels.create/patch).
+3. No deletion: Sift never requests full mail.google.com access and blocks messages.delete, messages.trash, batchDelete, TRASH, and SPAM mutations in client code.
 ```
 
 ### Client-Side-Only Data Flow Statement (CASA Applicability)
 
 ```text
-Sift is a 100% static client-side Single Page Application with zero backend servers, zero databases, zero proxy endpoints, and zero third-party analytics or AI API calls:
+Sift is a 100% static client-side SPA with zero backend servers, databases, proxies, analytics, or external AI API calls:
 
-1. Static delivery only: https://sift.eamonn.org/ serves only static HTML, CSS, JavaScript, and icon assets built from the public repository https://github.com/eobrain/newsletter-feed.
-2. Direct browser-to-Google data flow: OAuth 2.0 access tokens are obtained in the browser via Google Identity Services (accounts.google.com/gsi/client) and held strictly in volatile JavaScript memory (never written to localStorage, IndexedDB, cookies, or any server). All Gmail API calls go directly from the user's browser over HTTPS to https://gmail.googleapis.com.
-3. Browser-enforced Content-Security-Policy: The site serves an HTTP Content-Security-Policy header with "connect-src 'self' https://gmail.googleapis.com https://accounts.google.com https://oauth2.googleapis.com" and "form-action 'none'", enforcing in the browser that no Google user data or OAuth token can be transmitted to any developer-operated or third-party server.
+1. Static hosting: https://sift.eamonn.org/ serves only static HTML, CSS, JS, and icons built from https://github.com/eobrain/newsletter-feed.
+2. Direct browser-to-Google calls: OAuth tokens are obtained via Google Identity Services in the browser and held only in volatile JS memory (never localStorage, IndexedDB, cookies, or any server). All Gmail API requests go directly from the user's browser over HTTPS to https://gmail.googleapis.com.
+3. Enforced CSP: An HTTP Content-Security-Policy header sets "connect-src 'self' https://gmail.googleapis.com https://accounts.google.com https://oauth2.googleapis.com" and "form-action 'none'", preventing data transfer to any third-party server.
 
-Because no Google user data or OAuth credentials are ever accessed by, transmitted through, or stored on any developer or third-party server, server-side data storage/transmission is absent for CASA scoping purposes.
+No Google user data ever touches a developer or third-party server (CASA server scope is absent).
 ```
 
 ## 6. Handling Follow-Up Emails from Google Trust and Safety
