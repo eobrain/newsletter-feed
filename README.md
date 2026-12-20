@@ -4,7 +4,7 @@ Sift is a static web application for reading email newsletters directly from a G
 
 Live deployment: https://sift.eamonn.org/ (also mirrored at https://newsletter-feed.netlify.app/)
 
-Privacy Policy: https://sift.eamonn.org/privacy.html · Terms of Service: https://sift.eamonn.org/terms.html
+Privacy Policy: https://sift.eamonn.org/privacy · Terms of Service: https://sift.eamonn.org/terms
 
 ## Running Locally
 

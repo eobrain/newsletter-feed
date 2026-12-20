@@ -15,8 +15,8 @@ Google refuses `*.netlify.app` URLs for OAuth Brand Verification because `netlif
 2. In Netlify under the `newsletter-feed` project, open **Domain management -> Add a domain**, enter `sift.eamonn.org`, and confirm that you own `eamonn.org`.
 3. Wait a few minutes for DNS propagation and for Netlify to issue the Let's Encrypt TLS certificate, then verify that these three URLs load over HTTPS with status `200` and no redirects:
    - `https://sift.eamonn.org/`
-   - `https://sift.eamonn.org/privacy.html`
-   - `https://sift.eamonn.org/terms.html`
+   - `https://sift.eamonn.org/privacy`
+   - `https://sift.eamonn.org/terms`
 
 ## 2. Verify `eamonn.org` in Google Search Console
 
@@ -47,8 +47,8 @@ Fill in the **Branding** page with exact matches to the deployed site:
 - **User support email**: select your account address (or `e@obrain.com` if configured as a Google Group / alternate email on the project owner account)
 - **App logo**: upload `public/icon-120.png` from this repository (`120x120` PNG, 1.2 KB)
 - **Application home page**: `https://sift.eamonn.org/`
-- **Application privacy policy link**: `https://sift.eamonn.org/privacy.html`
-- **Application terms of service link**: `https://sift.eamonn.org/terms.html`
+- **Application privacy policy link**: `https://sift.eamonn.org/privacy`
+- **Application terms of service link**: `https://sift.eamonn.org/terms`
 - **Authorized domains**: `eamonn.org`
 - **Developer contact information**: `e@obrain.com`
 
@@ -69,7 +69,7 @@ Under **Audience**, click **Publish App** to switch Publishing status from **Tes
 Google reviewers reject restricted-scope submissions more often over demo video omissions than over anything else. Record a single, unedited screen capture (60 to 90 seconds, no background music needed, clear English UI) that shows every item below:
 
 1. Show the full browser window including the **address bar** for the entire recording, with browser language set to English.
-2. Start on `https://sift.eamonn.org/`. Pause briefly so the `Sift` heading, description, **Sign in with Google** button, and footer **Privacy Policy** link are all clearly visible, and click **Privacy Policy** (or open it briefly) to show `https://sift.eamonn.org/privacy.html` on the same domain.
+2. Start on `https://sift.eamonn.org/`. Pause briefly so the `Sift` heading, description, **Sign in with Google** button, and footer **Privacy Policy** link are all clearly visible, and click **Privacy Policy** (or open it briefly) to show `https://sift.eamonn.org/privacy` on the same domain.
 3. Click **Sign in with Google**. When the Google OAuth consent popup window opens, **widen the popup window** so its address bar visibly shows `client_id=1040938254276-065lhj3tlkl34gblvvour5d3arcvqv77.apps.googleusercontent.com` in the URL.
 4. Show the full OAuth consent screen in English displaying the app name `Sift` and the requested Gmail permission ("Read, compose, and send emails from your Gmail account" / modify messages and labels), and click **Continue** / **Allow**.
 5. Once the feed loads in Sift:

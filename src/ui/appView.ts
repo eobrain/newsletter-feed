@@ -946,9 +946,9 @@ export class NewsletterAppView {
           }
 
           <footer class="auth-footer" aria-label="Legal and source links">
-            <a href="/privacy.html">Privacy Policy</a>
+            <a href="/privacy">Privacy Policy</a>
             <span aria-hidden="true">·</span>
-            <a href="/terms.html">Terms of Service</a>
+            <a href="/terms">Terms of Service</a>
             <span aria-hidden="true">·</span>
             <a href="https://github.com/eobrain/newsletter-feed" target="_blank" rel="noopener noreferrer">Source Code</a>
           </footer>

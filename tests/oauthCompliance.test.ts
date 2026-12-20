@@ -16,8 +16,8 @@ describe('Google OAuth brand & restricted-scope verification compliance', () => 
     expect(doc.querySelector('h1')?.textContent?.trim()).toBe('Sift');
     expect(doc.body.textContent).toContain('newsletter feed reader');
 
-    const privacyLink = doc.querySelector<HTMLAnchorElement>('a[href="/privacy.html"]');
-    const termsLink = doc.querySelector<HTMLAnchorElement>('a[href="/terms.html"]');
+    const privacyLink = doc.querySelector<HTMLAnchorElement>('a[href="/privacy"]');
+    const termsLink = doc.querySelector<HTMLAnchorElement>('a[href="/terms"]');
     expect(privacyLink?.textContent).toContain('Privacy Policy');
     expect(termsLink?.textContent).toContain('Terms of Service');
   });
@@ -34,8 +34,8 @@ describe('Google OAuth brand & restricted-scope verification compliance', () => 
     expect(signInBtn?.textContent?.trim()).toBe('Sign in with Google');
     expect(signInBtn?.querySelector('svg.google-g-icon')).not.toBeNull();
 
-    expect(root.querySelector('a[href="/privacy.html"]')?.textContent).toBe('Privacy Policy');
-    expect(root.querySelector('a[href="/terms.html"]')?.textContent).toBe('Terms of Service');
+    expect(root.querySelector('a[href="/privacy"]')?.textContent).toBe('Privacy Policy');
+    expect(root.querySelector('a[href="/terms"]')?.textContent).toBe('Terms of Service');
 
     view.destroy();
   });
